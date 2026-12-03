@@ -112,3 +112,28 @@ class ConfigTests(unittest.TestCase):
             with self.subTest(override=override), patch.dict(os.environ, {**secure, **override}, clear=True):
                 with self.assertRaises(ConfigurationError):
                     Config.from_env()
+
+    def test_agy_env_vars_work_and_override_legacy_codex_vars(self):
+        agy_env = {
+            "FEISHU_APP_ID": "cli_new_application",
+            "FEISHU_APP_SECRET_FILE": str(self.secret),
+            "DATABASE_URL": "postgresql://test:test@db/test",
+            "AGY_WORKSPACE": "/host/agy/workspace",
+            "CODEX_WORKSPACE": "/host/old/workspace",
+            "AGY_URL": "ws://host.docker.internal:4505",
+            "CODEX_URL": "ws://host.docker.internal:4500",
+            "AGY_TOKEN_FILE": str(self.token),
+            "AGY_MODEL": "gemini-4-neon",
+            "AGY_REASONING_EFFORT": "high",
+            "AGY_READ_ONLY": "true",
+            "QUERY_TOKEN_FILE": str(self.token),
+        }
+        with patch.dict(os.environ, agy_env, clear=True):
+            config = Config.from_env()
+        self.assertEqual(config.workspace, "/host/agy/workspace")
+        self.assertEqual(config.agy_url, "ws://host.docker.internal:4505")
+        self.assertEqual(config.agy_executable, "agy")
+        self.assertEqual(config.model, "gemini-4-neon")
+        self.assertEqual(config.reasoning_effort, "high")
+        self.assertTrue(config.read_only)
+        self.assertTrue(config.topic_routing)

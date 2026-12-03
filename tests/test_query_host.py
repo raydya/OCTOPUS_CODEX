@@ -17,7 +17,7 @@ from urllib.error import HTTPError
 from octopus.dms import DmsAuthRequired
 from octopus.query_host import (
     MAX_RESPONSE_BYTES, QueryError, QueryHost, QueryHTTPServer,
-    _json, _NoRedirect, bounded_result, read_token, run_cli,
+    _json, _NoRedirect, bounded_result, load_grafana_config, read_token, run_cli,
 )
 
 
@@ -356,8 +356,31 @@ class QueryHostTests(unittest.TestCase):
         program = "import json,os;print(json.dumps({k:os.environ.get(k) for k in ['VE_CALLER_TYPE','VE_CALLER_NAME','VE_SKILL_NAME','QUERY_SECRET']}))"
         with patch.dict(os.environ, {"QUERY_SECRET": "must-not-be-inherited"}):
             result = run_cli([sys.executable, "-c", program], tls=True)
-        self.assertEqual(result, {"VE_CALLER_TYPE": "ai_agent", "VE_CALLER_NAME": "codex",
+        self.assertEqual(result, {"VE_CALLER_TYPE": "ai_agent", "VE_CALLER_NAME": "agy",
                                   "VE_SKILL_NAME": "volcengine-tls", "QUERY_SECRET": None})
+
+    def test_load_grafana_config_supports_agy_json_and_legacy_toml(self):
+        agy_json = self.directory / "mcp_config.json"
+        agy_json.write_text(json.dumps({
+            "mcpServers": {
+                "grafana": {
+                    "env": {
+                        "GRAFANA_URL": "https://grafana.example.com/",
+                        "GRAFANA_SERVICE_ACCOUNT_TOKEN": "glsa_test_token_123",
+                    }
+                }
+            }
+        }), encoding="utf-8")
+        self.assertEqual(load_grafana_config(agy_json), ("https://grafana.example.com", "glsa_test_token_123"))
+
+        legacy_toml = self.directory / "config.toml"
+        legacy_toml.write_text(
+            '[mcp_servers.grafana.env]\n'
+            'GRAFANA_URL = "https://legacy.grafana.example.com/"\n'
+            'GRAFANA_SERVICE_ACCOUNT_TOKEN = "glsa_legacy_456"\n',
+            encoding="utf-8",
+        )
+        self.assertEqual(load_grafana_config(legacy_toml), ("https://legacy.grafana.example.com", "glsa_legacy_456"))
 
     def test_private_token_permissions_and_symlink(self):
         path = self.directory / "token"

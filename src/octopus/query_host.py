@@ -208,7 +208,7 @@ def run_cli(argv: list[str], *, tls: bool = False, timeout: Optional[float] = No
         raise QueryError("query provider is not installed")
     environment = _subprocess_environment()
     if tls:
-        environment.update(VE_CALLER_TYPE="ai_agent", VE_CALLER_NAME="codex", VE_SKILL_NAME="volcengine-tls")
+        environment.update(VE_CALLER_TYPE="ai_agent", VE_CALLER_NAME="agy", VE_SKILL_NAME="volcengine-tls")
     try:
         process = subprocess.Popen([executable, *argv[1:]], stdin=subprocess.DEVNULL,
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=False,
@@ -288,24 +288,52 @@ class _NoRedirect(HTTPRedirectHandler):
         raise QueryError("query provider redirected unexpectedly")
 
 
+def _extract_grafana_env(config: Any) -> tuple[str, str]:
+    if not isinstance(config, dict):
+        raise ValueError()
+    servers = config.get("mcpServers") or config.get("mcp_servers")
+    if not isinstance(servers, dict):
+        raise ValueError()
+    grafana = servers.get("grafana")
+    if not isinstance(grafana, dict):
+        raise ValueError()
+    environment = grafana.get("env")
+    if not isinstance(environment, dict):
+        raise ValueError()
+    base = environment["GRAFANA_URL"]
+    token = environment["GRAFANA_SERVICE_ACCOUNT_TOKEN"]
+    parsed = urlsplit(base)
+    if (not isinstance(base, str) or parsed.scheme != "https" or not parsed.hostname
+            or parsed.username or parsed.password or parsed.query or parsed.fragment
+            or any(ord(c) < 32 for c in base) or not isinstance(token, str)
+            or not token or any(ord(c) < 32 for c in token)):
+        raise ValueError()
+    return base.rstrip("/"), token
+
+
 def load_grafana_config(path: Optional[Path] = None) -> tuple[str, str]:
     """Read only the already configured Grafana identity; never return it in results."""
-    try:
-        import tomllib
-        with (path or (Path.home() / ".codex" / "config.toml")).open("rb") as stream:
-            config = tomllib.load(stream)
-        environment = config["mcp_servers"]["grafana"]["env"]
-        base = environment["GRAFANA_URL"]
-        token = environment["GRAFANA_SERVICE_ACCOUNT_TOKEN"]
-        parsed = urlsplit(base)
-        if (not isinstance(base, str) or parsed.scheme != "https" or not parsed.hostname
-                or parsed.username or parsed.password or parsed.query or parsed.fragment
-                or any(ord(c) < 32 for c in base) or not isinstance(token, str)
-                or not token or any(ord(c) < 32 for c in token)):
-            raise ValueError()
-        return base.rstrip("/"), token
-    except (ImportError, OSError, ValueError, KeyError, TypeError, AttributeError):
-        raise QueryError("Grafana host configuration is unavailable") from None
+    import tomllib
+
+    candidates = (
+        [path] if path is not None else [
+            Path.home() / ".gemini" / "antigravity-cli" / "mcp_config.json",
+            Path.home() / ".gemini" / "antigravity" / "mcp_config.json",
+            Path.home() / ".gemini" / "antigravity-cli" / "settings.json",
+            Path.home() / ".codex" / "config.toml",
+        ]
+    )
+    for candidate in candidates:
+        try:
+            if candidate.suffix == ".json":
+                config = json.loads(candidate.read_text(encoding="utf-8"))
+            else:
+                with candidate.open("rb") as stream:
+                    config = tomllib.load(stream)
+            return _extract_grafana_env(config)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            continue
+    raise QueryError("Grafana host configuration is unavailable") from None
 
 
 class QueryHost:

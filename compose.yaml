@@ -31,13 +31,13 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:-octopus}
       POSTGRES_PASSWORD_FILE: /run/octopus/postgres_runtime_password
       DATABASE_MIGRATE: "false"
-      CODEX_URL: ws://host.docker.internal:${CODEX_PORT:-4500}
-      CODEX_TOKEN_FILE: /run/octopus/codex_token
-      CODEX_WORKSPACE: ${CODEX_WORKSPACE:-}
-      CODEX_MODEL: ${CODEX_MODEL:-}
-      CODEX_REASONING_EFFORT: ${CODEX_REASONING_EFFORT:-xhigh}
-      CODEX_READ_ONLY: ${CODEX_READ_ONLY:-true}
-      CODEX_TOPIC_ROUTING: ${CODEX_TOPIC_ROUTING:-true}
+      AGY_URL: ws://host.docker.internal:${AGY_PORT:-${CODEX_PORT:-4500}}
+      AGY_TOKEN_FILE: /run/octopus/codex_token
+      AGY_WORKSPACE: ${AGY_WORKSPACE:-${CODEX_WORKSPACE:-}}
+      AGY_MODEL: ${AGY_MODEL:-${CODEX_MODEL:-}}
+      AGY_REASONING_EFFORT: ${AGY_REASONING_EFFORT:-${CODEX_REASONING_EFFORT:-xhigh}}
+      AGY_READ_ONLY: ${AGY_READ_ONLY:-${CODEX_READ_ONLY:-true}}
+      AGY_TOPIC_ROUTING: ${AGY_TOPIC_ROUTING:-${CODEX_TOPIC_ROUTING:-true}}
       QUERY_HOST_URL: http://host.docker.internal:${OCTOPUS_QUERY_PORT:-4501}
       QUERY_TOKEN_FILE: /run/octopus/query_token
       MAX_PENDING_PER_USER: ${MAX_PENDING_PER_USER:-3}

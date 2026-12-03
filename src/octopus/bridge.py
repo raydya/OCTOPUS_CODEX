@@ -9,7 +9,7 @@ import re
 from dataclasses import dataclass, field, replace
 from typing import Any
 
-from .codex import ActiveTurnError, ThreadHistoryUnavailableError, TurnPreparationError
+from .agy import ActiveTurnError, ThreadHistoryUnavailableError, TurnPreparationError
 from .config import Config
 from .contracts import (Button, CardAction, CodexClient, CodexEvent, IncomingMessage,
                         Messenger, QuotedContext, ReferenceContextError, View)
@@ -47,14 +47,14 @@ class GroupContextError(ValueError):
 HELP = """直接发消息即可开始或继续当前对话。同一聊天中的每位用户有独立会话。
 支持图片和图文提问，每条最多4张图片，总大小不超过5 MiB。
 
-/new — 开启新会话（旧会话保存在 Codex）
+/new — 开启新会话（旧会话保存在 AGY）
 /status — 查看执行和排队状态
 /stop — 停止当前任务，并取消本会话排队任务
 /resume — 检查上次中断的任务后，恢复暂停的会话队列
 /last — 重新查看最近一次结果
 /approve 编号 — 允许指定的本次操作
 /deny 编号 — 拒绝指定的本次操作
-/answer 编号 答案 — 回答 Codex 的问题
+/answer 编号 答案 — 回答 AGY 的问题
 /help — 查看帮助
 
 任务进行中收到的新消息会排队。操作确认也可直接点击卡片按钮。"""
@@ -489,7 +489,7 @@ class Bridge:
                 help_text += "\n权限申请：未授权用户发送“申请权限”或 /apply；管理员用 /access-requests 查看待办，或点击申请通知的通过/拒绝按钮。"
                 help_text += "\n管理员自测：/access-test 给自己发送测试申请卡片，不改变任何成员权限。"
                 help_text += "\n" + _AUTH_HELP
-            await self._notice(message, "Codex 使用说明", help_text)
+            await self._notice(message, "AGY 使用说明", help_text)
         elif command == "/status":
             session = await self.store.get_session(key)
             queued = await self.store.pending_count(key)
@@ -510,12 +510,12 @@ class Bridge:
                             await self._notice(message, "旧会话仍在执行", "请先 /stop 停止宿主机上的旧任务，再使用 /new。")
                             return
                     except Exception:
-                        await self._notice(message, "无法确认旧会话状态", "已保留原会话。请恢复 Codex 连接并检查任务，之后再 /new。")
+                        await self._notice(message, "无法确认旧会话状态", "已保留原会话。请恢复 AGY 连接并检查任务，之后再 /new。")
                         return
                 await self.store.set_thread(key, None)
                 await self.store.set_blocked(key, None)
                 self.blocked.discard(key)
-                await self._notice(message, "已开启新会话", "下一条消息将创建新的 Codex 会话。")
+                await self._notice(message, "已开启新会话", "下一条消息将创建新的 AGY 会话。")
         elif command == "/resume":
             if key not in self.blocked:
                 status = "当前任务正在执行，排队消息会依次处理。" if key in self.busy else "队列可以正常处理消息。"
@@ -537,7 +537,7 @@ class Bridge:
                     if not self.router and await self.store.pending_count(key):
                         next_step = "先用 /stop 取消排队消息，再用 /new 开启新会话"
                     await self._notice(message, "无法恢复原会话历史",
-                        f"排队消息已保留。恢复 Codex 历史后可再 /resume。也可以{next_step}，重新发送原问题并附上引用的消息或图片。")
+                        f"排队消息已保留。恢复 AGY 历史后可再 /resume。也可以{next_step}，重新发送原问题并附上引用的消息或图片。")
                     return
                 except Exception:
                     await self._notice(message, "无法确认上次任务状态", "队列保持暂停，排队消息已保留。请稍后再 /resume。")
@@ -1043,7 +1043,7 @@ class Bridge:
                 await self._audit(job.message.sender_id, "privacy.queued", decision="deny", job_id=job.id)
                 await self._notice(job.message, "无法提供此类数据", PRIVACY_REFUSAL)
                 return
-            # Do not hold up Feishu's event ACK; wait here before starting Codex.
+            # Do not hold up Feishu's event ACK; wait here before starting AGY.
             await asyncio.shield(self._acknowledgement(job.message))
             if self.closed:
                 return
@@ -1088,7 +1088,7 @@ class Bridge:
             except (ActiveTurnError, ThreadHistoryUnavailableError):
                 raise
             except Exception as exc:
-                raise TurnPreparationError("Codex 会话准备失败") from exc
+                raise TurnPreparationError("AGY 会话准备失败") from exc
             if new_thread:
                 # A lost turn/start reply must leave a durable mapping for /stop.
                 await self.store.set_thread(job.session_key, new_thread)
@@ -1118,7 +1118,7 @@ class Bridge:
             await self.store.save_result(job.session_key, text, result.status)
             persisted_result = True
             if result.status == "connection_lost":
-                await self._block(job.session_key, "Codex 连接中断，检查项目状态后 /resume")
+                await self._block(job.session_key, "AGY 连接中断，检查项目状态后 /resume")
             await self.store.finish_job(job.id, None if result.status == "completed" else result.status)
             await self._audit(job.message.sender_id, "task.finish", decision=result.status, job_id=job.id)
             await self._clear_tickets(active)
@@ -1132,10 +1132,10 @@ class Bridge:
             if isinstance(exc, ActiveTurnError):
                 reason = "上次任务仍在执行。本条消息尚未提交，已保留在队列中。请等上次任务结束后 /resume。"
             elif isinstance(exc, ThreadHistoryUnavailableError):
-                reason = "Codex 无法读取原会话历史。本条消息尚未提交，队列已暂停。用 /resume 查看恢复方式。"
+                reason = "AGY 无法读取原会话历史。本条消息尚未提交，队列已暂停。用 /resume 查看恢复方式。"
             else:
-                reason = "Codex 启动准备失败，本条消息尚未提交，已保留在队列中。请稍后用 /resume 恢复。"
-            log.warning("Codex 任务尚未提交 (%s)", type(exc.__cause__ or exc).__name__)
+                reason = "AGY 启动准备失败，本条消息尚未提交，已保留在队列中。请稍后用 /resume 恢复。"
+            log.warning("AGY 任务尚未提交 (%s)", type(exc.__cause__ or exc).__name__)
             async with self._state_lock:
                 cancelled = (job.session_key in self._stop_starting or bool(active and active.stopping)
                              or not await self._authorized(job.message))
@@ -1236,7 +1236,7 @@ class Bridge:
                     except Exception:
                         pass
                     active.done.set_result(CodexEvent("completed", thread_id=event.thread_id,
-                        turn_id=event.turn_id, status="failed", error="无法处理 Codex 的交互请求"))
+                        turn_id=event.turn_id, status="failed", error="无法处理 AGY 的交互请求"))
             finally:
                 self.events.task_done()
 
@@ -1246,7 +1246,7 @@ class Bridge:
             for active in list(self.active.values()):
                 if not active.done.done():
                     active.done.set_result(CodexEvent("completed", thread_id=active.thread_id,
-                        turn_id=active.turn_id, status="connection_lost", error="Codex 连接中断，执行结果待确认；未自动重跑。"))
+                        turn_id=active.turn_id, status="connection_lost", error="AGY 连接中断，执行结果待确认；未自动重跑。"))
             self.fatal.set()  # supervisor restarts a fresh connection, durable queue is retained
             return
         active = self.active.get(event.thread_id)
@@ -1264,7 +1264,7 @@ class Bridge:
         elif event.type == "request_resolved":
             for ticket in list(self.tickets.values()):
                 if ticket.event.request_id == event.request_id and ticket.active is active:
-                    await self._remove_ticket(ticket, "此请求已由 Codex 关闭。")
+                    await self._remove_ticket(ticket, "此请求已由 AGY 关闭。")
 
     async def _ask(self, active: Active, event: CodexEvent) -> None:
         if event.request_id is None:
@@ -1279,7 +1279,7 @@ class Bridge:
             return
         if event.type == "question" and any(q.is_secret for q in event.questions):
             # Credentials should be configured locally, not copied into a chat transcript.
-            await self._notice(active.job.message, "需要本地配置", "Codex 请求了敏感输入。请在宿主机配置相关凭证后继续。")
+            await self._notice(active.job.message, "需要本地配置", "AGY 请求了敏感输入。请在宿主机配置相关凭证后继续。")
             await self.codex.interrupt(active.thread_id, event.turn_id or active.turn_id)
             return
         ticket = Ticket(secrets.token_hex(6), event, active)
@@ -1289,7 +1289,7 @@ class Bridge:
             for index, part in enumerate(details[:-1]):
                 await self._notice(active.job.message, f"操作详情（{index + 1}/{len(details)}）", part)
             text = details[-1] + f"\n\n编号：{ticket.id}\n也可回复 /approve {ticket.id} 或 /deny {ticket.id}"
-            view = View("approval", "Codex 请求操作确认", text, [
+            view = View("approval", "AGY 请求操作确认", text, [
                 Button("允许本次", ticket.id, "accept"), Button("拒绝", ticket.id, "decline")])
         else:
             lines = []
@@ -1301,7 +1301,7 @@ class Bridge:
             else:
                 example = json.dumps({q.id: "答案" for q in event.questions}, ensure_ascii=False)
                 lines.append(f"回复 /answer {ticket.id} {example}")
-            view = View("question", "Codex 需要补充信息", "\n\n".join(lines))
+            view = View("question", "AGY 需要补充信息", "\n\n".join(lines))
         if self.config.read_only:
             view = View(view.kind, view.title, redact_private_text(redact(view.text))[:32000], view.actions)
             if not await self._authorized(active.job.message):
@@ -1355,7 +1355,7 @@ class Bridge:
                 await self.codex.respond_question(ticket.event.request_id, answers or {})
             await self._remove_ticket(ticket, label or ("已允许本次操作。" if decision == "accept" else
                 "已拒绝本次操作。" if decision == "decline" else "已提交答案。"))
-            ticket.active.activity = "Codex 正在继续"
+            ticket.active.activity = "AGY 正在继续"
         except Exception:
             await self._remove_ticket(ticket, "提交未成功，此请求已失效。请查看任务状态。")
             raise

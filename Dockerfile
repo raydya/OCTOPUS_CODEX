@@ -19,6 +19,7 @@ RUN /opt/venv/bin/pip install --no-cache-dir --require-hashes -r requirements.lo
 COPY pyproject.toml /app/pyproject.toml
 COPY src /app/src
 COPY tests /app/tests
+COPY scripts/agy-host.sh scripts/agy_host.py scripts/agy_mcp_bridge.py /app/scripts/
 COPY scripts/codex-host.sh scripts/codex_host.py /app/scripts/
 COPY scripts/db_roles.py /app/scripts/
 COPY config /app/config

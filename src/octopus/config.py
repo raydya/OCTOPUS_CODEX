@@ -20,6 +20,22 @@ def _secret(name: str) -> str:
     return os.environ.get(name, "").strip()
 
 
+def _env_pair(primary: str, legacy: str, default: str = "") -> str:
+    if primary in os.environ and os.environ[primary].strip():
+        return os.environ[primary].strip()
+    if legacy in os.environ and os.environ[legacy].strip():
+        return os.environ[legacy].strip()
+    return default
+
+
+def _env_pair_raw(primary: str, legacy: str, default: str) -> str:
+    if primary in os.environ:
+        return os.environ[primary].strip()
+    if legacy in os.environ:
+        return os.environ[legacy].strip()
+    return default
+
+
 def _integer(name: str, default: int, low: int, high: int) -> int:
     try:
         value = int(os.environ.get(name, str(default)))
@@ -52,7 +68,7 @@ class Config:
     workspace: str
     codex_url: str | None
     codex_token_file: str | None
-    codex_executable: str = "codex"
+    codex_executable: str = "agy"
     model: str | None = None
     reasoning_effort: str | None = None
     allowed_users: tuple[str, ...] = ()
@@ -73,6 +89,18 @@ class Config:
     support_group_ids: tuple[str, ...] = ()
     topic_routing: bool = False
 
+    @property
+    def agy_url(self) -> str | None:
+        return self.codex_url
+
+    @property
+    def agy_token_file(self) -> str | None:
+        return self.codex_token_file
+
+    @property
+    def agy_executable(self) -> str:
+        return self.codex_executable
+
     @classmethod
     def from_env(cls) -> Config:
         app_id = os.environ.get("FEISHU_APP_ID", "").strip()
@@ -84,46 +112,48 @@ class Config:
         if not app_id.startswith("cli_"):
             raise ConfigurationError("FEISHU_APP_ID 应为新应用的 cli_ 开头的 App ID")
         database_url = database_url_from_env()
-        workspace = os.environ.get("CODEX_WORKSPACE", "").strip()
+        workspace = _env_pair("AGY_WORKSPACE", "CODEX_WORKSPACE")
         if not workspace or not workspace.startswith("/"):
-            raise ConfigurationError("CODEX_WORKSPACE 必须是宿主机项目的绝对路径")
-        url = os.environ.get("CODEX_URL", "").strip() or None
-        token_file = os.environ.get("CODEX_TOKEN_FILE", "").strip() or None
+            raise ConfigurationError("AGY_WORKSPACE / CODEX_WORKSPACE 必须是宿主机项目的绝对路径")
+        url = _env_pair("AGY_URL", "CODEX_URL") or None
+        token_file = _env_pair("AGY_TOKEN_FILE", "CODEX_TOKEN_FILE") or None
         if url:
             parsed = urlparse(url)
             if parsed.scheme not in {"ws", "wss"} or not parsed.hostname:
-                raise ConfigurationError("CODEX_URL 必须是 ws:// 或 wss:// 地址")
+                raise ConfigurationError("AGY_URL / CODEX_URL 必须是 ws:// 或 wss:// 地址")
             if parsed.username or parsed.password:
-                raise ConfigurationError("CODEX_URL 不可包含凭证，请使用 CODEX_TOKEN_FILE")
+                raise ConfigurationError("AGY_URL / CODEX_URL 不可包含凭证，请使用 AGY_TOKEN_FILE / CODEX_TOKEN_FILE")
             local_hosts = {"127.0.0.1", "localhost", "::1", "host.docker.internal"}
             if parsed.scheme == "ws" and parsed.hostname not in local_hosts:
-                raise ConfigurationError("远程 Codex 必须使用 wss://；ws:// 仅用于本机或 Docker 宿主机")
+                raise ConfigurationError("远程 AGY 必须使用 wss://；ws:// 仅用于本机或 Docker 宿主机")
             if not token_file or not Path(token_file).is_file():
-                raise ConfigurationError("CODEX_TOKEN_FILE 必须指向可读的认证令牌文件")
+                raise ConfigurationError("AGY_TOKEN_FILE / CODEX_TOKEN_FILE 必须指向可读的认证令牌文件")
             try:
                 if len(Path(token_file).read_text().strip()) < 32:
-                    raise ConfigurationError("Codex 认证令牌至少需要 32 个字符")
+                    raise ConfigurationError("AGY 认证令牌至少需要 32 个字符")
             except OSError as exc:
-                raise ConfigurationError("无法读取 Codex 认证令牌文件") from exc
+                raise ConfigurationError("无法读取 AGY 认证令牌文件") from exc
         elif not Path(workspace).is_dir():
-            raise ConfigurationError("本地模式的 CODEX_WORKSPACE 目录不存在")
+            raise ConfigurationError("本地模式的 AGY_WORKSPACE / CODEX_WORKSPACE 目录不存在")
         allow_groups = os.environ.get("FEISHU_ALLOW_GROUPS", "false").lower() == "true"
         bot_open_id = os.environ.get("FEISHU_BOT_OPEN_ID", "").strip() or None
         if allow_groups and (not bot_open_id or not bot_open_id.startswith("ou_")):
             raise ConfigurationError("启用群聊需设置新应用机器人自己的 FEISHU_BOT_OPEN_ID，以精确识别 @机器人")
-        read_only_value = os.environ.get("CODEX_READ_ONLY", "false").strip().lower()
+        read_only_value = _env_pair_raw("AGY_READ_ONLY", "CODEX_READ_ONLY", "false").lower()
         if read_only_value not in {"true", "false"}:
-            raise ConfigurationError("CODEX_READ_ONLY 必须为 true 或 false")
+            raise ConfigurationError("AGY_READ_ONLY / CODEX_READ_ONLY 必须为 true 或 false")
         read_only = read_only_value == "true"
-        routing_value = os.environ.get("CODEX_TOPIC_ROUTING", "true" if read_only else "false").strip().lower()
+        routing_value = _env_pair_raw(
+            "AGY_TOPIC_ROUTING", "CODEX_TOPIC_ROUTING", "true" if read_only else "false"
+        ).lower()
         if routing_value not in {"true", "false"} or (routing_value == "true" and not read_only):
-            raise ConfigurationError("CODEX_TOPIC_ROUTING 必须为 true 或 false，且仅支持只读模式")
-        reasoning_effort = os.environ.get("CODEX_REASONING_EFFORT", "").strip() or None
+            raise ConfigurationError("AGY_TOPIC_ROUTING / CODEX_TOPIC_ROUTING 必须为 true 或 false，且仅支持只读模式")
+        reasoning_effort = _env_pair("AGY_REASONING_EFFORT", "CODEX_REASONING_EFFORT") or None
         if reasoning_effort is not None and reasoning_effort not in {
             "low", "medium", "high", "xhigh", "max", "ultra",
         }:
             raise ConfigurationError(
-                "CODEX_REASONING_EFFORT 必须为 low、medium、high、xhigh、max、ultra 或留空"
+                "AGY_REASONING_EFFORT / CODEX_REASONING_EFFORT 必须为 low、medium、high、xhigh、max、ultra 或留空"
             )
         query_url = os.environ.get("QUERY_HOST_URL", "http://host.docker.internal:4501").strip()
         query_token_file = os.environ.get("QUERY_TOKEN_FILE", "").strip() or None
@@ -134,14 +164,14 @@ class Config:
                     or parsed_query.query or parsed_query.fragment):
                 raise ConfigurationError("QUERY_HOST_URL 只能指向本机查询服务")
             if not url or not query_token_file or not Path(query_token_file).is_file():
-                raise ConfigurationError("只读模式需要宿主机 Codex 和 QUERY_TOKEN_FILE")
+                raise ConfigurationError("只读模式需要宿主机 AGY 和 QUERY_TOKEN_FILE")
             if len(Path(query_token_file).read_text().strip()) < 32:
                 raise ConfigurationError("查询接口令牌至少需要32字符")
         return cls(
             app_id=app_id, app_secret=app_secret, database_url=database_url, workspace=workspace,
             codex_url=url, codex_token_file=token_file,
-            codex_executable=os.environ.get("CODEX_EXECUTABLE", "codex"),
-            model=os.environ.get("CODEX_MODEL", "").strip() or None,
+            codex_executable=_env_pair("AGY_EXECUTABLE", "CODEX_EXECUTABLE", "agy"),
+            model=_env_pair("AGY_MODEL", "CODEX_MODEL") or None,
             reasoning_effort=reasoning_effort,
             allowed_users=tuple(x.strip() for x in os.environ.get("FEISHU_ALLOWED_USERS", "").split(",") if x.strip()),
             allow_groups=allow_groups, bot_open_id=bot_open_id,

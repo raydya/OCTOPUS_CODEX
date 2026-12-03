@@ -1,6 +1,6 @@
-# OCTOPUS CODEX
+# OCTOPUS AGY
 
-使用一个独立的飞书企业自建应用，持续与宿主机上的只读 Codex 对话，回答业务和排障问题。
+使用一个独立的飞书企业自建应用，持续与宿主机上的只读 AGY（Antigravity CLI, `agy acp`）对话，回答业务和排障问题。
 
 ```text
 飞书私聊（成员名单） / 机器人已加入的群（@机器人）
@@ -11,17 +11,17 @@
                               └── 独立数据库 octopus、独立账号
           │ 带 Bearer 认证的 WebSocket
           ▼
-宿主机独立 Codex app-server
-          ├── 原生文件 / shell 工具 → 宿主机源码（文件系统只读）
-          ├── 本机 MCP → 只读工具（写操作和未标注工具拒绝）
-          └── 动态查询工具 → 宿主机认证查询接口（127.0.0.1:4501）
+宿主机 AGY ACP 托管服务（scripts/agy_host.py → agy acp --sandbox）
+          ├── 原生只读文件 / 受限只读命令 → 宿主机源码（只读沙箱 + 权限门控）
+          ├── 本机只读 MCP → 只读工具（写操作与执行类工具拒绝）
+          └── octopus_queries MCP 桥接 → bridge → 宿主机认证查询接口（127.0.0.1:4501）
                               ├── TLS / Grafana / 飞书文档（现有查询账号）
                               └── DMS（可信源码证据登记、pro 只读查询）
 ```
 
 机器人应用凭证只从本项目读取；文档查询复用宿主机 `lark-cli` 的现有身份。
 私聊按「聊天 + 发送人」隔离；群聊按「群 + 话题根消息」管理会话，不接管桌面端已打开的对话。独立 @消息可以读取同群近期原文，选出相关问题后开启自己的业务会话。
-Python 在本项目容器运行，PostgreSQL 由独立 `local-infra` Compose 管理；Codex 在宿主机执行。
+Python 在本项目容器运行，PostgreSQL 由独立 `local-infra` Compose 管理；AGY 在宿主机通过 `agy acp` 执行。
 
 ## 已实现
 
@@ -39,8 +39,8 @@ Python 在本项目容器运行，PostgreSQL 由独立 `local-infra` Compose 管
 
 ## 1. 准备配置
 
-宿主机需要 Docker Desktop、Docker Compose、Python 3.12+（宿主机脚本只用标准库）和已登录的 Codex CLI。
-宿主启动时从 `PATH` 选择本机已安装的 Codex CLI。在只读模式下，启动器会为可识别的 Homebrew Codex 安装包保留一份项目私有的运行副本。Homebrew 升级并清理旧目录后，运行中的服务仍能调用同版本的命令执行程序。下次重启会选用当时安装的版本。其他安装方式继续使用原启动路径。app-server 的 WebSocket 接口仍为实验性接口。桥接在连接及每轮任务时核验独立配置、只读权限和工具策略，协议不支持或权限核验失败时拒绝执行。升级并重启后，应运行连接检查，并用真实的只读命令验证工具可用。
+宿主机需要 Docker Desktop、Docker Compose、Python 3.12+（宿主机脚本只用标准库）和已登录的 Antigravity CLI（`agy`）。
+宿主启动时从 `PATH` 选择本机已安装的 `agy` CLI，通过 `scripts/agy_host.py` 在 `127.0.0.1:4500` 提供带 Bearer 令牌认证的 WebSocket 服务，并将 JSON-RPC 2.0 流量桥接到 `agy acp`（只读模式下启用 `--sandbox` 与 `mode=default`，并注入 `octopus_queries` 本机 MCP 桥接）。桥接在连接时通过 `octopus/hostInfo` 核验宿主机 AGY 运行时、只读沙箱状态、工作目录与规则，核验失败时拒绝接入。环境变量支持新 `AGY_*` 命名，同时向下兼容既有 `.env` 中的 `CODEX_*` 与 `.secrets/codex_token`。
 
 ```bash
 bash scripts/bootstrap.sh
@@ -64,28 +64,15 @@ bash scripts/bootstrap.sh
 
 ```dotenv
 FEISHU_APP_ID=你的新应用AppID
-CODEX_WORKSPACE=/Users/你的用户名/Projects/rere
-CODEX_PORT=4500
-CODEX_READ_ONLY=true
-CODEX_DIAGNOSTICS_ENABLED=false
+AGY_WORKSPACE=/Users/你的用户名/Projects/rere
+AGY_PORT=4500
+AGY_READ_ONLY=true
+AGY_DIAGNOSTICS_ENABLED=false
 ```
 
-工作目录为源码目录的绝对路径，默认 `~/Projects/rere`；宿主机和 bridge 使用同一个 `CODEX_WORKSPACE`。启动器创建独立 `CODEX_HOME`，复用 Codex 登录并保留真实 `HOME`，让原生技能发现和已有 MCP OAuth 登录继续可用；不导入个人审批权限、hooks 或插件配置。
-Codex 使用原生文件、shell 和图片工具读取宿主机内容，能自行按文件名、子目录和内容搜索，不再经过旧 `code_search` 的2500文件扫描预算。文件系统权限为全局只读，工作目录不是读取边界；不能创建、覆盖或删除文件，也不能提权。原生命令禁止联网，线上查询通过只读 MCP 或下述受控接口执行，数据库补证仍仅通过受控接口。
-旧会话保留记录，每轮显式启用本地只读执行环境，覆盖之前的空环境设置。Codex 0.163.0 无法在恢复线程时更新动态工具目录，因此旧会话的 `code_read` 仅作为 DMS 证据登记兼容入口；旧搜索工具调用会提示改用原生 shell，不再执行旧扫描器。
+（已有 `.env` 中的 `CODEX_WORKSPACE`、`CODEX_PORT`、`CODEX_READ_ONLY`、`CODEX_MODEL`、`CODEX_REASONING_EFFORT`、`CODEX_PROXY_URL`、`CODEX_TOPIC_ROUTING` 和 `.secrets/codex_token` 均继续兼容；若同时配置，以 `AGY_*` 为准。）
 
-MCP、skills 和 `AGENTS.md` 的加载方式：
-
-- MCP：宿主机启动时从原 `CODEX_HOME/config.toml`（默认 `~/.codex/config.toml`）导入 `mcp_servers`，保留服务连接和已有工具选择，统一使用 `default_tools_approval_mode="writes"` 和 `approval_policy="never"`。标记 `readOnlyHint=true` 的工具可以调用，写工具和未标注工具在调用前被拒绝；继承配置中的逐工具 `approve` 不会覆盖这条规则。新增或更改服务配置后重启宿主机 Codex。
-- Grafana 额外强制 `--disable-write`，移除允许原始 SQL 或重新开放写工具的参数。通用代码执行、浏览器和电脑操作 MCP（例如本机 `node_repl`、`computer-use`）继续禁用，它们可能错误标注只读并绕过原生命令沙箱。其他 MCP 的只读判断依赖管理员配置的服务准确声明工具标注，不能把声明当成对远程实现的沙箱隔离。
-- Skills：使用 Codex 原生发现，覆盖原 `~/.codex/skills`、`~/.agents/skills`、本应用 `.agents/skills` 和工作目录作用域的技能。私有 `CODEX_HOME/skills` 下使用目录软链关联源技能，内置 `.system` 安装在私有目录，不改个人技能。每轮 `skills/list(forceReload=true)` 刷新旧会话的技能目录；技能脚本仍受只读和网络权限限制。
-- `AGENTS.md`：关联全局 `AGENTS.md` / `AGENTS.override.md`，并恢复原生工作目录作用域的项目指令加载，预算为原生默认 32 KiB。不会在开场递归加载 `~/Projects/rere` 下所有子仓库的规则；读取具体仓库时应遵循其适用规则。自动加载的指令不能扩大写权限或绕过应用的隐私、数据库规则。
-- 每轮开始前重新核验 MCP 配置，调用原生 MCP reload 并等待工具目录，使已有线程获得新增只读工具，不重置会话。原生 MCP 调用不经过应用的 30 次受控查询预算或查询结果预脱敏；最终飞书回答仍经过输出脱敏。
-
-`CODEX_MODEL` 留空时使用 bot 独立 Codex 配置的默认模型。`CODEX_REASONING_EFFORT` 控制业务问答的思考强度，Docker Compose 默认使用 `xhigh`。修改后重建 bridge 容器，已有会话从下一轮开始生效。话题分类使用模型默认的思考强度。
-
-回答规则由 `config/codex-readonly.json` 的 `developer_instructions` 统一管理：只围绕当前问题及上下文，通过代码、文档、必要的业务数据、日志和指标核验事实；只给出有证据支持的答案，不扩展话题或提出改进方案。证据不足或无法形成有效结论时，明确承认目前无法得出可靠结论，同时简要总结与当前问题相关的已获得信息及关键证据缺口；区分已核验事实、用户提供的线索和代码行为，不猜测原因或追加建议、追问。没有可核验事实时如实说明，不编造总结。只读运行时关闭交互式追问工具。
-修改全局规则后需重启本项目独立 Codex host 和 bridge，仅修改规则无需重新构建镜像。桥接握手读取完整规则，在每轮 `turn/start` 中通过 `additionalContext` 的 `application` 类型传入当前规则，明确替代历史规则；已有私聊和群话题保留上下文，从下一轮采用新规则。规则优先按自然段分项，每项最多3000字节，避免接口截断长文本，回答规则和安全条款均完整保留。Codex 0.163.0 的 `thread/resume.developerInstructions` 虽接受新值，却不会替换历史中的开发者消息，因此不能只依赖恢复会话时传参。
+回答规则由 `config/agy-readonly.json`（兼容回退 `config/codex-readonly.json`）的 `developer_instructions` 统一管理，在 `session/new` / `session/resume` 时通过 ACP `_meta.antigravity.systemPrompt.append` 传入。只读模式下，所有 `session/request_permission` 请求均由客户端按默认拒绝策略核验：放行原生只读文件/检索工具、受限只读沙箱命令、本机只读 MCP 工具和 `octopus_queries` 受控查询工具；拒绝所有文件写/改/删、提权、非只读命令和写/执行类 MCP 工具。修改全局规则后重启宿主机 `agy-host.sh` 和 `bridge` 即可生效。
 
 ## 2. 配置飞书新应用
 
@@ -102,34 +89,34 @@ MCP、skills 和 `AGENTS.md` 的加载方式：
 开放给同事时，先在应用后台扩大可用范围；同事能私聊 bot 后，可发送“申请权限”或 `/apply` 申请加入。bot 会用本应用身份给当前启用的管理员发送“通过 / 拒绝”卡片，管理员同意后成为普通成员。也可继续在 bot 成员名单手动添加。此流程只管理 bot 对话权限，飞书后台的应用可用范围仍需单独配置。
 参考：[接收消息](https://open.feishu.cn/document/server-docs/im-v1/message/events/receive)、[卡片回传](https://open.feishu.cn/document/uAjLw4CM/ukzMukzMukzM/feishu-cards/card-callback-communication)、[官方 Python SDK](https://github.com/larksuite/oapi-sdk-python)。
 
-## 3. 启动宿主机 Codex 接口
+## 3. 启动宿主机 AGY 接口
 
 在宿主机终端运行并保持它运行：
 
 ```bash
-bash scripts/codex-host.sh
+bash scripts/agy-host.sh
+# （也保留 bash scripts/codex-host.sh 兼容入口）
 # 另一个宿主机终端
 python3.12 scripts/query_host.py
 ```
 
-它启动独立的 `codex app-server`，默认监听 `127.0.0.1:4500`，要求 `.secrets/codex_token` 中的认证令牌。容器通过 Docker Desktop 的 `host.docker.internal` 连接它。
-它不会连接、停止或修改桌面 Codex 的后台服务。
+它启动宿主机 WebSocket-ACP 桥接进程（后端为 `agy acp`），默认监听 `127.0.0.1:4500`，要求 `.secrets/agy_token` 或 `.secrets/codex_token` 中的认证令牌。容器通过 Docker Desktop 的 `host.docker.internal` 连接它。
 
-启动脚本会读取项目 `.env` 中的 `CODEX_PORT` 和 `CODEX_PROXY_URL`，环境变量优先。
-若本机 Codex 需要代理访问模型服务，填写本机代理的 HTTP / mixed 监听地址，例如 Clash：
+启动脚本会读取项目 `.env` 中的 `AGY_PORT` / `CODEX_PORT` 和 `AGY_PROXY_URL` / `CODEX_PROXY_URL`，环境变量优先。
+若本机 AGY 需要代理访问模型服务，填写本机代理的 HTTP / mixed 监听地址，例如 Clash：
 
 ```dotenv
-CODEX_PROXY_URL=http://127.0.0.1:7890
+AGY_PROXY_URL=http://127.0.0.1:7890
 ```
 
-它给宿主机 Codex 设置大小写 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY`，并将本机地址和 `host.docker.internal` 加入 `NO_PROXY`，保留已有绕过规则。
+它给宿主机 AGY 设置大小写 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY`，并将本机地址和 `host.docker.internal` 加入 `NO_PROXY`，保留已有绕过规则。
 留空时继承终端现有代理；只读取配置值，不执行 `.env` 中的 shell 表达式。
 修改代理后需停止并重新运行此宿主机脚本；Docker 容器无需配置这个本机代理地址。Clash 也需要保持运行。
 
-如修改端口，在 `.env` 中改 `CODEX_PORT` 后重建 bridge 容器，并重新启动宿主机脚本。也可临时覆盖宿主机端口：
+如修改端口，在 `.env` 中改 `AGY_PORT` 后重建 bridge 容器，并重新启动宿主机脚本。也可临时覆盖宿主机端口：
 
 ```bash
-CODEX_PORT=4502 bash scripts/codex-host.sh
+AGY_PORT=4502 bash scripts/agy-host.sh
 ```
 
 电脑需要保持开机和联网。若需要随登录自动启动，可以用 macOS 的服务管理器管理此脚本；本项目不会自动安装用户级系统服务。
@@ -398,10 +385,13 @@ uv run python -m unittest discover -s tests -v
 Python 依赖由 `uv.lock` 锁定，镜像使用含哈希的 `requirements.lock` 安装同一套依赖。
 
 ```text
-src/octopus/config.py       配置与凭证文件读取
+src/octopus/config.py       配置与凭证文件读取（支持 AGY_* 与 CODEX_* 兼容）
 src/octopus/feishu.py       官方 SDK、长连接子进程、消息与卡片
-src/octopus/codex.py        认证 WebSocket / stdio、JSON-RPC、线程生命周期
+src/octopus/agy.py          AGY ACP 客户端（认证 WebSocket / stdio、权限门控、受控查询桥接）
+src/octopus/codex.py        兼容导出层（指向 agy.py）
 src/octopus/store.py        PostgreSQL 会话、队列、配对用户、结果和服务锁
 src/octopus/bridge.py       调度、指令、审批、问题、恢复策略
 src/octopus/__main__.py     启动、配对、健康检查
+scripts/agy_host.py         宿主机纯标准库 WebSocket-ACP 桥接与本地 MCP 回调服务
+scripts/agy_mcp_bridge.py   注入到 AGY 会话的受控查询 stdio MCP 桥接
 ```

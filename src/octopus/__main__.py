@@ -11,8 +11,8 @@ import sys
 import time
 from pathlib import Path
 
+from .agy import AgyClient
 from .bridge import Bridge
-from .codex import AppServerClient
 from .config import Config, ConfigurationError, database_url_from_env
 from .contracts import CardAction, IncomingMessage, View
 from .feishu import FeishuMessenger
@@ -41,12 +41,15 @@ def stop_event() -> asyncio.Event:
     return stop
 
 
-def codex_client(config: Config) -> AppServerClient:
-    return AppServerClient(executable=config.codex_executable, model=config.model,
-                           reasoning_effort=config.reasoning_effort,
-                           url=config.codex_url, token_file=config.codex_token_file,
-                           read_only=config.read_only, tool_specs=TOOL_SPECS if config.read_only else None,
-                           tool_timeout=max(90, min(config.task_timeout, 450)) if config.read_only else 90)
+def agy_client(config: Config) -> AgyClient:
+    return AgyClient(executable=config.agy_executable, model=config.model,
+                     reasoning_effort=config.reasoning_effort,
+                     url=config.agy_url, token_file=config.agy_token_file,
+                     read_only=config.read_only, tool_specs=TOOL_SPECS if config.read_only else None,
+                     tool_timeout=max(90, min(config.task_timeout, 450)) if config.read_only else 90)
+
+
+codex_client = agy_client
 
 
 async def run(wait_for_config: bool) -> None:
@@ -85,7 +88,7 @@ async def run(wait_for_config: bool) -> None:
                                     bot_open_id=config.bot_open_id,
                                     allow_groups=config.read_only and config.allow_groups)
         queries = QueryClient(config.query_url, config.query_token_file) if config.read_only else None
-        bridge = Bridge(config, store, messenger, codex_client(config), queries=queries)
+        bridge = Bridge(config, store, messenger, agy_client(config), queries=queries)
         await bridge.start()
         log.info("已启动应用 %s 的桥接进程；消息接收情况需在飞书验证。", config.app_id)
         while not stop.is_set() and not bridge.fatal.is_set():
@@ -99,12 +102,12 @@ async def run(wait_for_config: bool) -> None:
             except TimeoutError:
                 pass
         if bridge.fatal.is_set():
-            status("codex_disconnected")
+            status("agy_disconnected")
             try:
                 await asyncio.wait_for(bridge.idle.wait(), 5)
             except TimeoutError:
                 pass
-            raise RuntimeError("Codex 连接中断，等待 Compose 重启恢复；未知结果的会话会暂停")
+            raise RuntimeError("AGY 连接中断，等待 Compose 重启恢复；未知结果的会话会暂停")
     finally:
         if bridge:
             try:
@@ -155,7 +158,7 @@ async def pair() -> None:
                 message = complete.result()
                 try:
                     await messenger.send(message.chat_id, View("info", "配对成功",
-                        "此飞书账户已绑定本地 Codex。桥接即将就绪，可以发送 /help 查看命令。"), message.id)
+                        "此飞书账户已绑定本地 AGY。桥接即将就绪，可以发送 /help 查看命令。"), message.id)
                 except Exception:
                     log.warning("用户已保存，但配对通知发送失败；请检查机器人发消息权限")
                 print("配对成功，用户已保存到 PostgreSQL。", flush=True)
@@ -172,12 +175,12 @@ async def pair() -> None:
 async def check() -> None:
     config = Config.from_env()
     store = await Store.open(config.database_url, config.app_id, migrate=config.database_migrate)
-    client = codex_client(config)
+    client = agy_client(config)
     try:
         await client.start()
         if config.read_only:
             await QueryClient(config.query_url, config.query_token_file).check()
-        print(f"App ID：{config.app_id}\nPostgreSQL：连接成功\nCodex：认证和协议握手成功")
+        print(f"App ID：{config.app_id}\nPostgreSQL：连接成功\nAGY：认证和协议握手成功")
         if config.read_only:
             print("只读配置核验：通过\n宿主机受控查询接口：连接成功")
         print("未执行模型任务。飞书权限和收发消息仍需配对时验证。")
@@ -211,7 +214,7 @@ async def manage(args: argparse.Namespace) -> None:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="独立飞书应用与宿主机 Codex 的持续会话桥接")
+    parser = argparse.ArgumentParser(description="独立飞书应用与宿主机 AGY 的持续会话桥接")
     parser.add_argument("command", choices=["run", "pair", "check", "health", "members"], nargs="?", default="run")
     parser.add_argument("operation", choices=["list", "add", "disable", "enable"], nargs="?", default="list")
     parser.add_argument("open_id", nargs="?")
