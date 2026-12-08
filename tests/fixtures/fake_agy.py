@@ -126,6 +126,13 @@ class FakeAcpServer:
             self.write({"jsonrpc": "2.0", "id": rpc_id, "result": {"stopReason": "end_turn"}})
             return
 
+        if "DENY_AND_ABORT" in text:
+            await self.request_permission(sid, {
+                "name": "edit_file", "kind": "edit", "title": "Edit app.py", "rawInput": {"Path": "app.py"},
+            })
+            self.write({"jsonrpc": "2.0", "id": rpc_id, "result": {"stopReason": "cancelled"}})
+            return
+
         if "ASK_WRITE_PERMISSION" in text:
             choice = await self.request_permission(sid, {
                 "name": "edit_file", "kind": "edit", "title": "Edit app.py", "rawInput": {"Path": "app.py"},
@@ -171,9 +178,9 @@ class FakeAcpServer:
                 self.write({"jsonrpc": "2.0", "id": rpc_id, "result": {"stopReason": "end_turn"}})
                 return
             choice = await self.request_permission(sid, {
-                "name": f"mcp_octopus_queries_{tool_name}",
+                "name": f"mcp_octopus_queries_b355067e_{tool_name}",
                 "kind": "other",
-                "title": f"Run mcp_octopus_queries_{tool_name}",
+                "title": f"Run mcp_octopus_queries_b355067e_{tool_name}",
                 "rawInput": {"query": "order", "toolSummary": "synthetic summary"},
             })
             if choice != "allow":

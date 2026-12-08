@@ -96,12 +96,16 @@ _SAFE_READONLY_BINS = frozenset({
     "rg", "grep", "egrep", "fgrep", "ls", "cat", "head", "tail", "wc", "nl",
     "cut", "uniq", "tr", "jq", "stat", "file", "tree", "pwd", "basename",
     "dirname", "readlink", "realpath", "diff", "which", "echo", "printf",
+    "true", "false", "cd",
 })
 _SAFE_GIT_SUBCOMMANDS = frozenset({
     "status", "log", "show", "diff", "blame", "grep", "ls-files", "ls-tree",
     "rev-parse", "branch", "tag", "describe", "shortlog", "cat-file", "merge-base",
 })
-_SHELL_FORBIDDEN_SNIPPETS = ("$(", "`", ">", ">>", "<(", ">(", ";", "&&", "||", "\n", "\r")
+_SHELL_FORBIDDEN_SNIPPETS = ("$(", "`", "<(", ">(", "\n", "\r")
+_SHELL_CHAIN_OPERATORS = frozenset({"|", "||", "&&", ";"})
+_OCTOPUS_MCP_TOOL_RE = re.compile(r"^mcp_octopus_queries_(?:[0-9a-f]{8}_)?([A-Za-z0-9_-]+)$")
+_OCTOPUS_MCP_SERVER_RE = re.compile(r"^octopus_queries(?:_[0-9a-f]{8})?$")
 
 
 def _object(value: Any) -> dict[str, Any]:
@@ -196,9 +200,8 @@ def is_readonly_shell_command(command: str) -> bool:
         return False
     if any(token in command for token in _SHELL_FORBIDDEN_SNIPPETS):
         return False
-    # Split safe pipelines on unquoted `|`
     try:
-        lexer = shlex.shlex(command, posix=True)
+        lexer = shlex.shlex(command, posix=True, punctuation_chars="|&;<>")
         lexer.whitespace_split = True
         lexer.commenters = ""
         tokens = list(lexer)
@@ -206,16 +209,27 @@ def is_readonly_shell_command(command: str) -> bool:
         return False
     if not tokens:
         return False
+
     segments: list[list[str]] = [[]]
-    for token in tokens:
-        if token == "|":
+    idx = 0
+    while idx < len(tokens):
+        token = tokens[idx]
+        if token in _SHELL_CHAIN_OPERATORS:
             if not segments[-1]:
                 return False
             segments.append([])
-        elif token in {"&", "&&", "||", ";"} or ">" in token or token.startswith("<"):
+            idx += 1
+            continue
+        # Permit stderr-only silencing/merging: `2>/dev/null` and `2>&1`
+        if (token == "2" and idx + 2 < len(tokens)
+                and ((tokens[idx + 1] == ">" and tokens[idx + 2] == "/dev/null")
+                     or (tokens[idx + 1] == ">&" and tokens[idx + 2] == "1"))):
+            idx += 3
+            continue
+        if token == "&" or token.startswith((">", "<")):
             return False
-        else:
-            segments[-1].append(token)
+        segments[-1].append(token)
+        idx += 1
     if not segments[-1]:
         return False
 
@@ -274,10 +288,12 @@ def is_readonly_tool_call_allowed(tool_call: dict[str, Any], dynamic_tool_names:
     if kind in {"edit", "delete", "move"} or name in _FORBIDDEN_TOOLS:
         return False
 
-    # Controlled Octopus query MCP tools (forwarded back through Bridge._query_tool)
-    if name.startswith("mcp_octopus_queries_"):
-        suffix = name.removeprefix("mcp_octopus_queries_")
-        return suffix in dynamic_tool_names
+    # Controlled Octopus query MCP tools (forwarded back through Bridge._query_tool).
+    # AGY ACP namespaces session-scoped MCP servers with an 8-hex suffix
+    # (e.g. mcp_octopus_queries_b355067e_docs_search).
+    octopus_match = _OCTOPUS_MCP_TOOL_RE.match(name)
+    if octopus_match:
+        return octopus_match.group(1) in dynamic_tool_names
 
     # Native read/search tools
     if kind in {"read", "search"} or name in _NATIVE_READ_TOOLS:
@@ -296,7 +312,7 @@ def is_readonly_tool_call_allowed(tool_call: dict[str, Any], dynamic_tool_names:
         tool = _string(raw_input.get("ToolName")).lower()
         if not server or not tool:
             return False
-        if server == "octopus_queries":
+        if _OCTOPUS_MCP_SERVER_RE.match(server):
             return tool in dynamic_tool_names
         if _DANGEROUS_MCP_SERVERS.search(server):
             return False
@@ -355,6 +371,7 @@ class _ActiveTurn:
     turn_id: str
     chunks: list[str] = field(default_factory=list)
     cancelled: bool = False
+    denied_tools: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -919,12 +936,21 @@ class AgyClient:
                     del self._prompts[request_id]
                     self._emit(CodexEvent("request_resolved", thread_id=thread_id, request_id=request_id))
         if not self._closed:
+            final_text = "".join(turn_state.chunks)
+            if not final_text.strip() and turn_state.denied_tools and not turn_state.cancelled:
+                denied_summary = "、".join(turn_state.denied_tools)
+                final_text = (
+                    f"当前为只读模式，AGY 尝试调用未放行的工具（{denied_summary}）已被拒绝并中止执行。"
+                    "请改为仅依赖代码、文档、日志、指标或受控业务查询的问题，或补充相关上下文后重试。"
+                )
+                if status == "interrupted":
+                    status = "completed"
             self._emit(CodexEvent(
                 "completed",
                 thread_id=thread_id,
                 turn_id=turn_state.turn_id,
                 status=status,
-                text="".join(turn_state.chunks),
+                text=final_text,
                 error=error_text,
             ))
 
@@ -1115,6 +1141,12 @@ class AgyClient:
 
             if self.read_only:
                 allowed = is_readonly_tool_call_allowed(tool_call, self._tool_names)
+                if not allowed:
+                    tool_label = _string(tool_call.get("name")) or _string(tool_call.get("kind")) or "unknown"
+                    logger.warning("AGY 只读模式拒绝工具调用：%s", tool_label)
+                    active = self._active_turns.get(session_id)
+                    if active is not None and tool_label not in active.denied_tools and len(active.denied_tools) < 5:
+                        active.denied_tools.append(tool_label)
                 await self._reply_permission(request_id, options, allow=allowed)
                 return
 

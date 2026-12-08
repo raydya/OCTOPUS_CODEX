@@ -34,6 +34,11 @@ class ReadonlyPolicyTests(unittest.TestCase):
     def test_shell_command_allowlist(self):
         for safe in (
             "rg -n foo src/",
+            'rg -l "ITC-94352" . || true',
+            'git log --all --grep="ITC-94352" -n 10 --oneline || true',
+            'cd subrepo && git status; ls -la',
+            'rg "a|b > c" src/ 2>/dev/null | head -n 10',
+            "rg foo 2>&1 | wc -l",
             "ls -la",
             "git log -n 5 --oneline",
             "git status",
@@ -48,9 +53,11 @@ class ReadonlyPolicyTests(unittest.TestCase):
         for unsafe in (
             "rm -rf /tmp/foo",
             "echo hi > out.txt",
+            "echo hi 2> out.txt",
             "cat a.txt >> b.txt",
             "rg foo && rm bar",
-            "ls; pwd",
+            "ls; rm -rf /tmp/x",
+            "ls &",
             "echo $(whoami)",
             "sed -i 's/a/b/' file.py",
             "find . -delete",
@@ -69,7 +76,13 @@ class ReadonlyPolicyTests(unittest.TestCase):
         self.assertTrue(is_readonly_tool_call_allowed({"name": "read_file", "kind": "read"}, dynamic))
         self.assertTrue(is_readonly_tool_call_allowed({"name": "grep_search", "kind": "search"}, dynamic))
         self.assertTrue(is_readonly_tool_call_allowed({"name": "mcp_octopus_queries_docs_search", "kind": "other"}, dynamic))
+        self.assertTrue(is_readonly_tool_call_allowed({"name": "mcp_octopus_queries_b355067e_docs_search", "kind": "other"}, dynamic))
         self.assertFalse(is_readonly_tool_call_allowed({"name": "mcp_octopus_queries_unknown", "kind": "other"}, dynamic))
+        self.assertFalse(is_readonly_tool_call_allowed({"name": "mcp_octopus_queries_b355067e_unknown", "kind": "other"}, dynamic))
+        self.assertTrue(is_readonly_tool_call_allowed({
+            "name": "call_mcp_tool", "kind": "other",
+            "rawInput": {"ServerName": "octopus_queries_b355067e", "ToolName": "docs_search"},
+        }, dynamic))
         self.assertFalse(is_readonly_tool_call_allowed({"name": "edit_file", "kind": "edit"}, dynamic))
         self.assertFalse(is_readonly_tool_call_allowed({"name": "write_file", "kind": "other"}, dynamic))
         self.assertFalse(is_readonly_tool_call_allowed({"name": "run_command", "kind": "execute",
@@ -219,6 +232,14 @@ class AgyHostWebSocketIntegrationTests(unittest.IsolatedAsyncioTestCase):
             while (ev := await asyncio.wait_for(events.get(), 5)).type != "completed":
                 pass
             self.assertEqual(ev.text, "permission=deny")
+
+            # When AGY aborts silently after a read-only denial, emit a clear explanation
+            await client.start_turn(sid, "DENY_AND_ABORT")
+            while (ev := await asyncio.wait_for(events.get(), 5)).type != "completed":
+                pass
+            self.assertEqual(ev.status, "completed")
+            self.assertIn("edit_file", ev.text)
+            self.assertIn("只读模式", ev.text)
 
             # Controlled query MCP tool round-trips through agy_mcp_bridge -> AgyHostServer -> Bridge._query_tool
             turn_id = await client.start_turn(sid, "CALL_MCP_TOOL:docs_search")
