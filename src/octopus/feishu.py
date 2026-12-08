@@ -455,17 +455,33 @@ def build_card(view: View) -> dict[str, Any]:
               "approval": "orange", "question": "purple", "info": "blue"}
     columns = []
     for index, action in enumerate(view.actions[:8]):
-        if not action.ticket_id or len(action.ticket_id) > 128:
-            raise ValueError("Invalid approval ticket ID")
-        columns.append({
-            "tag": "column", "width": "weighted", "weight": 1,
-            "elements": [{
+        if action.url:
+            if not action.url.startswith("https://") or len(action.url) > 2048:
+                raise ValueError("Invalid button URL")
+            button_element: dict[str, Any] = {
+                "tag": "button", "text": {"tag": "plain_text", "content": action.label[:80]},
+                "type": "primary_filled" if index == 0 else "default",
+                "width": "fill", "behaviors": [{
+                    "type": "open_url",
+                    "default_url": action.url,
+                    "pc_url": action.url,
+                    "android_url": action.url,
+                    "ios_url": action.url,
+                }],
+            }
+        else:
+            if not action.ticket_id or len(action.ticket_id) > 128:
+                raise ValueError("Invalid approval ticket ID")
+            button_element = {
                 "tag": "button", "text": {"tag": "plain_text", "content": action.label[:80]},
                 "type": "danger" if action.decision == "decline" else "primary_filled" if index == 0 else "default",
                 "width": "fill", "behaviors": [{"type": "callback", "value": {
                     "ticketId": action.ticket_id, "decision": action.decision,
                 }}],
-            }],
+            }
+        columns.append({
+            "tag": "column", "width": "weighted", "weight": 1,
+            "elements": [button_element],
         })
     card: dict[str, Any] = {
         "schema": "2.0",
@@ -615,6 +631,16 @@ class _LarkApi:
                    .request_body(body).build())
         return self.client.im.v1.message.create(request)
 
+    def get_chat(self, chat_id: str) -> Any:
+        from lark_oapi.api.im.v1 import GetChatRequest
+        request = GetChatRequest.builder().chat_id(chat_id).build()
+        return self.client.im.v1.chat.get(request)
+
+    def get_user(self, open_id: str) -> Any:
+        from lark_oapi.api.contact.v3 import GetUserRequest
+        request = GetUserRequest.builder().user_id(open_id).user_id_type("open_id").build()
+        return self.client.contact.v3.user.get(request)
+
     def get_message(self, message_id: str) -> Any:
         from lark_oapi.api.im.v1 import GetMessageRequest
         # The default format can replace a 2.0 card with an upgrade placeholder.
@@ -748,6 +774,8 @@ class FeishuMessenger:
         self._allow_groups = allow_groups
         # Known chat types only control reply presentation, never authorization.
         self._known_group_ids: set[str] = set()
+        self._chat_names: dict[str, str] = {}
+        self._user_names: dict[str, str] = {}
         for chat_id in support_group_ids:
             self.remember_group(chat_id)
         self._api = api
@@ -911,6 +939,42 @@ class FeishuMessenger:
 
     async def update(self, message_id: str, view: View) -> None:
         await self._request("update", message_id, _json(build_card(view)))
+
+    async def get_chat_name(self, chat_id: str) -> str | None:
+        if not isinstance(chat_id, str) or not re.fullmatch(r"oc_[A-Za-z0-9_-]{1,128}", chat_id):
+            return None
+        cached = self._chat_names.get(chat_id)
+        if cached:
+            return cached
+        try:
+            response = await asyncio.wait_for(self._request("get_chat", chat_id), timeout=5)
+            name = getattr(getattr(response, "data", None), "name", None)
+            if isinstance(name, str) and name.strip():
+                if len(self._chat_names) >= 256:
+                    self._chat_names.clear()
+                self._chat_names[chat_id] = name.strip()
+                return self._chat_names[chat_id]
+        except Exception:
+            pass
+        return None
+
+    async def get_user_name(self, open_id: str) -> str | None:
+        if not isinstance(open_id, str) or not re.fullmatch(r"ou_[A-Za-z0-9_-]{1,128}", open_id):
+            return None
+        cached = self._user_names.get(open_id)
+        if cached:
+            return cached
+        try:
+            response = await asyncio.wait_for(self._request("get_user", open_id), timeout=5)
+            name = getattr(getattr(getattr(response, "data", None), "user", None), "name", None)
+            if isinstance(name, str) and name.strip():
+                if len(self._user_names) >= 256:
+                    self._user_names.clear()
+                self._user_names[open_id] = name.strip()
+                return self._user_names[open_id]
+        except Exception:
+            pass
+        return None
 
     async def add_reaction(self, message_id: str, emoji_type: str = "Typing") -> str:
         if not isinstance(message_id, str) or not message_id.strip():

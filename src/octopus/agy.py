@@ -424,14 +424,18 @@ class AgyClient:
         reasoning_effort: str | None = None,
         tool_timeout: float = 90,
         developer_instructions: str | None = None,
+        mode: str = "default",
     ):
         if not math.isfinite(request_timeout) or request_timeout <= 0:
             raise ValueError("request_timeout 必须是正数")
         if not math.isfinite(tool_timeout) or not 0 < tool_timeout <= 900:
             raise ValueError("tool_timeout 必须在 0 到 900 秒之间")
+        if mode not in {"default", "accept-edits", "auto", "plan"}:
+            raise ValueError("mode 必须为 default、accept-edits、auto 或 plan")
         self.executable = executable
         self.model = model
         self.reasoning_effort = reasoning_effort
+        self.mode = "default" if read_only else mode
         self.request_timeout = request_timeout
         self.tool_timeout = tool_timeout
         self.extra_args = list(extra_args or [])
@@ -826,10 +830,17 @@ class AgyClient:
                     "sessionId": session_id, "configId": "thought_level", "value": target_effort,
                 })
 
-        if self.read_only and "mode" in options_by_id and options_by_id["mode"].get("currentValue") != "default":
-            await self._request("session/set_config_option", {
-                "sessionId": session_id, "configId": "mode", "value": "default",
-            })
+        target_mode = "default" if self.read_only else self.mode
+        if target_mode and "mode" in options_by_id:
+            mode_opt = options_by_id["mode"]
+            valid_modes = {
+                opt.get("value") for opt in (mode_opt.get("options") or [])
+                if isinstance(opt, dict) and isinstance(opt.get("value"), str)
+            }
+            if (not valid_modes or target_mode in valid_modes) and mode_opt.get("currentValue") != target_mode:
+                await self._request("session/set_config_option", {
+                    "sessionId": session_id, "configId": "mode", "value": target_mode,
+                })
 
     async def create_thread(self, cwd: str) -> str:
         effective_cwd = self._effective_cwd(cwd)
@@ -1160,11 +1171,17 @@ class AgyClient:
             active = self._active_turns.get(session_id)
             turn_id = active.turn_id if active else ""
             raw_input = _object(tool_call.get("rawInput") or tool_call.get("args"))
+            path_value = raw_input.get("Path") or raw_input.get("TargetFile") or raw_input.get("path")
+            command_value = _string(raw_input.get("CommandLine") or raw_input.get("command"))
             detail_parts = [
                 _string(tool_call.get("title")) or name,
-                _string(raw_input.get("CommandLine") or raw_input.get("command")),
-                f"路径：{raw_input['Path']}" if raw_input.get("Path") else "",
+                f"命令：{command_value}" if command_value else "",
+                f"路径：{path_value}" if path_value else "",
             ]
+            if not command_value and not path_value and raw_input:
+                compact = {k: v for k, v in raw_input.items() if k != "toolSummary"}
+                if compact:
+                    detail_parts.append("参数：" + json.dumps(compact, ensure_ascii=False)[:1000])
             detail = "\n".join(part for part in detail_parts if part) or "AGY 请求执行操作"
             self._prompts[request_id] = _Prompt(
                 "approval",

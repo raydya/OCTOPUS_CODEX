@@ -1094,6 +1094,20 @@ class ListenerHealthTests(unittest.TestCase):
         bounded("https://example.invalid", timeout=(1, 2))
         self.assertEqual(post.call_args.kwargs["timeout"], (1, 2))
 
+    def test_build_card_supports_open_url_button_and_rejects_non_https(self):
+        url = "https://applink.feishu.cn/client/chat/open?openChatId=oc_group_1"
+        card = build_card(View("info", "提醒", "内容", [Button("打开群聊", url=url)]))
+        button = card["body"]["elements"][1]["columns"][0]["elements"][0]
+        self.assertEqual(button["behaviors"], [{
+            "type": "open_url",
+            "default_url": url,
+            "pc_url": url,
+            "android_url": url,
+            "ios_url": url,
+        }])
+        with self.assertRaises(ValueError):
+            build_card(View("info", "提醒", "内容", [Button("坏链接", url="javascript:alert(1)")]))
+
 
 if __name__ == "__main__":
     unittest.main()

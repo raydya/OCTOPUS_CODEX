@@ -161,6 +161,36 @@ class AgyStdioClientTests(unittest.IsolatedAsyncioTestCase):
         completed = await self.next_event("completed")
         self.assertEqual(completed.status, "interrupted")
 
+    async def test_non_readonly_auto_mode_sets_mode_config_option(self):
+        log_file = Path(tempfile.gettempdir()) / f"fake-agy-mode-{os.getpid()}.jsonl"
+        log_file.unlink(missing_ok=True)
+        self.addCleanup(lambda: log_file.unlink(missing_ok=True))
+        prev = os.environ.get("FAKE_AGY_LOG")
+        os.environ["FAKE_AGY_LOG"] = str(log_file)
+        client = AgyClient(
+            sys.executable,
+            extra_args=[str(FAKE_AGY)],
+            mode="auto",
+            request_timeout=10,
+        )
+        try:
+            await client.start()
+            sid = await client.create_thread(str(PROJECT_ROOT))
+            self.assertTrue(sid.startswith("agy-session-"))
+        finally:
+            await client.close()
+            if prev is None:
+                os.environ.pop("FAKE_AGY_LOG", None)
+            else:
+                os.environ["FAKE_AGY_LOG"] = prev
+        entries = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+        self.assertTrue(any(
+            e.get("method") == "session/set_config_option"
+            and e.get("params", {}).get("configId") == "mode"
+            and e.get("params", {}).get("value") == "auto"
+            for e in entries
+        ))
+
     async def test_non_readonly_approval_flow_and_auto_read(self):
         sid = await self.client.create_thread(str(PROJECT_ROOT))
         # Read tools auto-allow without prompting user

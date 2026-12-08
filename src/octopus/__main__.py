@@ -43,7 +43,7 @@ def stop_event() -> asyncio.Event:
 
 def agy_client(config: Config) -> AgyClient:
     return AgyClient(executable=config.agy_executable, model=config.model,
-                     reasoning_effort=config.reasoning_effort,
+                     reasoning_effort=config.reasoning_effort, mode=config.mode,
                      url=config.agy_url, token_file=config.agy_token_file,
                      read_only=config.read_only, tool_specs=TOOL_SPECS if config.read_only else None,
                      tool_timeout=max(90, min(config.task_timeout, 450)) if config.read_only else 90)
@@ -86,7 +86,7 @@ async def run(wait_for_config: bool) -> None:
             return
         messenger = FeishuMessenger(config.app_id, config.app_secret, logger=log.info,
                                     bot_open_id=config.bot_open_id,
-                                    allow_groups=config.read_only and config.allow_groups)
+                                    allow_groups=config.allow_groups)
         queries = QueryClient(config.query_url, config.query_token_file) if config.read_only else None
         bridge = Bridge(config, store, messenger, agy_client(config), queries=queries)
         await bridge.start()

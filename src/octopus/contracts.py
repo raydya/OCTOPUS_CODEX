@@ -58,8 +58,9 @@ class CardAction:
 @dataclass(frozen=True)
 class Button:
     label: str
-    ticket_id: str
-    decision: Literal["accept", "decline"]
+    ticket_id: str = ""
+    decision: Literal["accept", "decline"] = "accept"
+    url: str = ""
 
 
 @dataclass(frozen=True)

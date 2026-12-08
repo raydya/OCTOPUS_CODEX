@@ -264,6 +264,9 @@ class FakeMessenger:
         self.send_gates: dict[str, asyncio.Event] = {}
         self.send_entered: asyncio.Queue[str] = asyncio.Queue()
         self.images: dict[tuple[str, str], bytes] = {}
+        self.chat_names: dict[str, str] = {}
+        self.user_names: dict[str, str] = {}
+        self.user_records: list[Sent] = []
         self.download_calls: list[tuple[str, str]] = []
         self.download_entered: asyncio.Queue[str] = asyncio.Queue()
         self.download_gates: dict[str, asyncio.Event] = {}
@@ -304,6 +307,18 @@ class FakeMessenger:
         if self.download_error:
             raise self.download_error
         return self.images[(message_id, image_key)]
+
+    async def get_chat_name(self, chat_id: str) -> str | None:
+        return self.chat_names.get(chat_id)
+
+    async def get_user_name(self, open_id: str) -> str | None:
+        return self.user_names.get(open_id)
+
+    async def send_user(self, open_id: str, view: View, *, request_id: str | None = None) -> str:
+        identifier = f"om_dm_{len(self.user_records) + 1}"
+        self.user_records.append(Sent(identifier, open_id, view, request_id, "send_user"))
+        self.changed.set()
+        return identifier
 
     async def send(self, chat: str, view: View, reply_to: str | None = None) -> str:
         if self.fail_results and view.kind == "result":
@@ -1130,6 +1145,66 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
         notice = await self.messenger.wait_record(lambda record: record.reply_to == "new-unverified")
         self.assertIn("无法确认", notice.view.title)
         self.assertEqual(self.store.sessions[key].thread_id, "old-thread")
+
+    async def test_personal_group_responds_only_to_owner_mention_and_notifies_owner_on_strangers(self):
+        self.config = replace(self.config, allowed_users=("ou_alice",), allow_groups=True, bot_open_id="ou_bot")
+        self.messenger.chat_names["oc_team"] = "ITC-94352 排障群"
+        self.messenger.user_names["ou_mallory"] = "王五"
+        bridge = await self.start()
+
+        # 1. Owner @bot in group runs AGY with group chat_id context
+        owner_group_msg = IncomingMessage(
+            "om_owner_grp", "oc_team", "ou_alice", "总结一下这个群", "group", 1000, mentioned_bot=True,
+        )
+        await bridge.receive(owner_group_msg)
+        turn = await self.codex.next_turn()
+        self.assertIn("chat_id=oc_team", turn.text)
+        self.assertIn("总结一下这个群", turn.text)
+        self.codex.complete(turn, "群总结完成")
+        reply = await self.messenger.wait_record(lambda r: r.reply_to == "om_owner_grp" and r.view.kind == "result")
+        self.assertEqual(reply.chat, "oc_team")
+
+        # 2. Owner message without @bot in group is ignored
+        await bridge.receive(IncomingMessage("om_owner_plain", "oc_team", "ou_alice", "随便聊聊", "group", 1001, mentioned_bot=False))
+        await asyncio.sleep(0.05)
+        self.assertEqual(len(self.codex.turns), 1)
+        self.assertEqual(self.messenger.user_records, [])
+
+        # 3. Stranger @bot in group -> no AGY turn, no group reply, DM alert to owner with clickable group link
+        stranger_grp = IncomingMessage(
+            "om_stranger_grp", "oc_team", "ou_mallory", "帮我查下订单", "group", 1002, mentioned_bot=True,
+        )
+        await bridge.receive(stranger_grp)
+        # Duplicate delivery must not double-notify
+        await bridge.receive(stranger_grp)
+        await until(self.messenger.changed, lambda: len(self.messenger.user_records) == 1)
+        await asyncio.sleep(0.05)
+        self.assertEqual(len(self.codex.turns), 1)
+        self.assertEqual(len(self.messenger.user_records), 1)
+        grp_alert = self.messenger.user_records[0]
+        self.assertEqual(grp_alert.chat, "ou_alice")
+        self.assertEqual(grp_alert.view.title, "有人在群里 @ 了机器人")
+        self.assertIn("ITC-94352 排障群", grp_alert.view.text)
+        self.assertIn("王五", grp_alert.view.text)
+        self.assertIn("帮我查下订单", grp_alert.view.text)
+        expected_grp_url = "https://applink.feishu.cn/client/chat/open?openChatId=oc_team"
+        self.assertIn(expected_grp_url, grp_alert.view.text)
+        self.assertEqual(len(grp_alert.view.actions), 1)
+        self.assertEqual(grp_alert.view.actions[0].url, expected_grp_url)
+
+        # 4. Stranger private DM -> no AGY turn, DM alert to owner with clickable user chat link
+        stranger_dm = IncomingMessage("om_stranger_dm", "oc_dm_mallory", "ou_mallory", "你好机器人", "p2p", 1003)
+        await bridge.receive(stranger_dm)
+        await until(self.messenger.changed, lambda: len(self.messenger.user_records) == 2)
+        self.assertEqual(len(self.codex.turns), 1)
+        dm_alert = self.messenger.user_records[1]
+        self.assertEqual(dm_alert.chat, "ou_alice")
+        self.assertEqual(dm_alert.view.title, "有人私聊了机器人")
+        self.assertIn("王五", dm_alert.view.text)
+        self.assertIn("你好机器人", dm_alert.view.text)
+        expected_dm_url = "https://applink.feishu.cn/client/chat/open?openId=ou_mallory"
+        self.assertIn(expected_dm_url, dm_alert.view.text)
+        self.assertEqual(dm_alert.view.actions[0].url, expected_dm_url)
 
 
 if __name__ == "__main__":

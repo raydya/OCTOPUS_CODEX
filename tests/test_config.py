@@ -137,3 +137,18 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(config.reasoning_effort, "high")
         self.assertTrue(config.read_only)
         self.assertTrue(config.topic_routing)
+        self.assertEqual(config.mode, "default")
+
+    def test_agy_mode_auto_allowed_only_outside_readonly(self):
+        with patch.dict(os.environ, {**self.env, "AGY_MODE": "auto", "AGY_TOPIC_ROUTING": ""}, clear=True):
+            config = Config.from_env()
+        self.assertEqual(config.mode, "auto")
+        self.assertFalse(config.topic_routing)
+        with patch.dict(os.environ, {
+            **self.env, "AGY_READ_ONLY": "true", "QUERY_TOKEN_FILE": str(self.token), "AGY_MODE": "auto",
+        }, clear=True):
+            with self.assertRaisesRegex(ConfigurationError, "AGY_MODE"):
+                Config.from_env()
+        with patch.dict(os.environ, {**self.env, "AGY_MODE": "yolo"}, clear=True):
+            with self.assertRaisesRegex(ConfigurationError, "AGY_MODE"):
+                Config.from_env()

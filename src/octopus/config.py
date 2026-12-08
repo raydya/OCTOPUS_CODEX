@@ -71,6 +71,7 @@ class Config:
     codex_executable: str = "agy"
     model: str | None = None
     reasoning_effort: str | None = None
+    mode: str = "default"
     allowed_users: tuple[str, ...] = ()
     allow_groups: bool = False
     bot_open_id: str | None = None
@@ -143,11 +144,15 @@ class Config:
         if read_only_value not in {"true", "false"}:
             raise ConfigurationError("AGY_READ_ONLY / CODEX_READ_ONLY 必须为 true 或 false")
         read_only = read_only_value == "true"
-        routing_value = _env_pair_raw(
-            "AGY_TOPIC_ROUTING", "CODEX_TOPIC_ROUTING", "true" if read_only else "false"
-        ).lower()
+        routing_raw = _env_pair_raw("AGY_TOPIC_ROUTING", "CODEX_TOPIC_ROUTING", "").lower()
+        routing_value = routing_raw or ("true" if read_only else "false")
         if routing_value not in {"true", "false"} or (routing_value == "true" and not read_only):
             raise ConfigurationError("AGY_TOPIC_ROUTING / CODEX_TOPIC_ROUTING 必须为 true 或 false，且仅支持只读模式")
+        mode = os.environ.get("AGY_MODE", "").strip().lower() or "default"
+        if mode not in {"default", "accept-edits", "auto", "plan"}:
+            raise ConfigurationError("AGY_MODE 必须为 default、accept-edits、auto 或 plan")
+        if read_only and mode != "default":
+            raise ConfigurationError("只读模式下 AGY_MODE 必须为 default")
         reasoning_effort = _env_pair("AGY_REASONING_EFFORT", "CODEX_REASONING_EFFORT") or None
         if reasoning_effort is not None and reasoning_effort not in {
             "low", "medium", "high", "xhigh", "max", "ultra",
@@ -173,6 +178,7 @@ class Config:
             codex_executable=_env_pair("AGY_EXECUTABLE", "CODEX_EXECUTABLE", "agy"),
             model=_env_pair("AGY_MODEL", "CODEX_MODEL") or None,
             reasoning_effort=reasoning_effort,
+            mode=mode,
             allowed_users=tuple(x.strip() for x in os.environ.get("FEISHU_ALLOWED_USERS", "").split(",") if x.strip()),
             allow_groups=allow_groups, bot_open_id=bot_open_id,
             max_concurrent=_integer("MAX_CONCURRENT_TASKS", 1, 1, 8),

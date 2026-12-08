@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import json
 import logging
 import secrets
 import time
 import re
+from urllib.parse import quote
+import uuid
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -125,6 +128,7 @@ class Bridge:
         self.tickets: dict[str, Ticket] = {}
         self.tasks: set[asyncio.Task[Any]] = set()
         self.acknowledgements: dict[str, asyncio.Task[None]] = {}
+        self._notified_unauthorized: deque[str] = deque(maxlen=512)
         self._reaction_cleanup_wakeup = asyncio.Event()
         self.events: asyncio.Queue[CodexEvent] = asyncio.Queue()
         self.wakeup = asyncio.Event()
@@ -244,7 +248,12 @@ class Bridge:
 
     async def _authorized(self, message: IncomingMessage) -> bool:
         if not self.config.read_only:
-            return message.sender_id in self.allowed and (message.chat_type != "group" or self.config.allow_groups)
+            if message.chat_type == "group":
+                if self.config.allow_groups and message.mentioned_bot and message.sender_id in self.allowed:
+                    self.messenger.remember_group(message.chat_id)
+                    return True
+                return False
+            return message.sender_id in self.allowed
         if message.chat_type == "group" and not self._support_group(message):
             return False
         member = await self.store.member(message.sender_id)
@@ -273,6 +282,10 @@ class Bridge:
                     self._background(self.access.reply(message, reply))
                 return
         if not authorized:
+            if (not self.config.read_only and message.sender_id not in self.allowed
+                    and (message.chat_type == "p2p"
+                         or (message.chat_type == "group" and message.mentioned_bot))):
+                self._background(self._notify_owner_unauthorized(message))
             return
         if (self.router and message.text.strip() in {"换个问题", "新问题", "另一个问题"}
                 and not message.image_keys and not message.attachment_error):
@@ -338,6 +351,56 @@ class Bridge:
                 self.routing_wakeup.set()
             if key in self.blocked and not self.router:
                 self._background(self._notice(message, "会话已暂停", "消息已保存。请检查上次中断的任务，再 /resume 恢复队列。"))
+
+    async def _notify_owner_unauthorized(self, message: IncomingMessage) -> None:
+        if message.id in self._notified_unauthorized:
+            return
+        self._notified_unauthorized.append(message.id)
+        owners = sorted(self.allowed)
+        if not owners:
+            return
+        get_user_name = getattr(self.messenger, "get_user_name", None)
+        get_chat_name = getattr(self.messenger, "get_chat_name", None)
+        sender_name = await get_user_name(message.sender_id) if callable(get_user_name) else None
+        sender_label = f"{sender_name}（`{message.sender_id}`）" if sender_name else f"`{message.sender_id}`"
+        preview = (message.text or "").strip()
+        if len(preview) > 800:
+            preview = preview[:800] + "…"
+        if message.image_keys:
+            img_note = f"[含 {len(message.image_keys)} 张图片]"
+            preview = f"{preview}\n{img_note}".strip()
+        if not preview:
+            preview = "（空消息）"
+
+        if message.chat_type == "group":
+            chat_name = await get_chat_name(message.chat_id) if callable(get_chat_name) else None
+            chat_label = f"{chat_name}（`{message.chat_id}`）" if chat_name else f"`{message.chat_id}`"
+            link = f"https://applink.feishu.cn/client/chat/open?openChatId={quote(message.chat_id, safe='')}"
+            title = "有人在群里 @ 了机器人"
+            body = (
+                f"**群聊**：{chat_label}\n"
+                f"**发送人**：{sender_label}\n"
+                f"**消息内容**：\n{preview}\n\n"
+                f"[点击跳转到对应群聊]({link})"
+            )
+            actions = [Button("打开群聊", url=link)]
+        else:
+            link = f"https://applink.feishu.cn/client/chat/open?openId={quote(message.sender_id, safe='')}"
+            title = "有人私聊了机器人"
+            body = (
+                f"**发送人**：{sender_label}\n"
+                f"**消息内容**：\n{preview}\n\n"
+                f"[点击打开与对方私聊]({link})"
+            )
+            actions = [Button("去私聊对方", url=link)]
+
+        view = View("info", title, body, actions)
+        for owner_id in owners:
+            request_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"unauth:{message.id}:{owner_id}"))
+            try:
+                await self.messenger.send_user(owner_id, view, request_id=request_id)
+            except Exception:
+                log.warning("发送未授权访问私聊提醒失败")
 
     def _acknowledgement(self, message: IncomingMessage) -> asyncio.Task[None]:
         """Share the pending HTTP request between the inbox and the job worker."""
@@ -1073,6 +1136,9 @@ class Bridge:
                 prompt, context_data_allowed, question = await self._quoted_prompt(job.message)
                 if self.config.read_only and (job.message.image_keys or not context_data_allowed):
                     await self.store.restrict_session_data(job.session_key)
+            elif not self.config.read_only and job.message.chat_type == "group":
+                topic_note = f", topic_id={job.message.topic_id}" if job.message.root_id else ""
+                prompt = f"[当前飞书群聊上下文：chat_id={job.message.chat_id}{topic_note}]\n{prompt}"
             if (self.closed or job.session_key in self._stop_starting
                     or not await self._authorized(job.message)):
                 await self.store.finish_job(job.id, "任务已取消或成员已停用")
