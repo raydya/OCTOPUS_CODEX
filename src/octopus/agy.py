@@ -872,7 +872,9 @@ class AgyClient:
                     or "not found" in lowered or "no session" in lowered
                     or "cannot find" in lowered or "unknown session" in lowered):
                 raise ThreadHistoryUnavailableError("AGY 找不到这个会话的历史记录。") from None
-            if error.code == -32601:
+            if (error.code == -32601
+                    or "session/load" in lowered
+                    or "failed to read session" in lowered):
                 try:
                     result = _object(await self._request("session/load", params))
                 except _RpcError:

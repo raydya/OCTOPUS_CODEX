@@ -232,39 +232,47 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
         messenger._connection = Mock()
         return messenger, api
 
-    async def test_support_group_replies_stay_in_topic_without_changing_other_chats(self):
+    async def test_replies_use_thread_in_both_groups_and_private_chats_with_fallback(self):
         messenger, api = self.messenger(allow_groups=True, support_group_ids=("oc_support",))
         view = View("result", "", "处理结果")
         await messenger.send("oc_support", view, "om_question")
         self.assertTrue(api.send.call_args.args[4])
         self.assertEqual(api.send.call_args.args[2], "om_question")
-        await messenger.send("oc_other", view, "om_question")
-        self.assertFalse(api.send.call_args.args[4])
+        await messenger.send("oc_private", view, "om_private")
+        self.assertTrue(api.send.call_args.args[4])
         await messenger.send("oc_support", view)
         self.assertFalse(api.send.call_args.args[4])
+        api.send.side_effect = [
+            SimpleNamespace(code=230071, data=None),
+            SimpleNamespace(code=0, data=SimpleNamespace(message_id="om_fallback")),
+        ]
+        sent_id = await messenger.send("oc_legacy_group", view, "om_q2")
+        self.assertEqual(sent_id, "om_fallback")
+        self.assertEqual([call.args[4] for call in api.send.call_args_list[-2:]], [True, False])
         await messenger.close()
 
-    async def test_received_group_marks_reply_type_without_treating_private_as_group(self):
+    async def test_received_group_marks_known_group_without_treating_private_as_group(self):
         messenger, api = self.messenger(allow_groups=True)
         messenger._on_message = AsyncMock()
         await messenger._deliver({"type": "message", "payload": asdict(self.topic_trigger(chat_id="oc_new"))})
         private = replace(self.topic_trigger(chat_id="oc_private"), chat_type="p2p", root_id="", parent_id="")
         await messenger._deliver({"type": "message", "payload": asdict(private)})
+        self.assertIn("oc_new", messenger._known_group_ids)
+        self.assertNotIn("oc_private", messenger._known_group_ids)
         await messenger.send("oc_new", View("result", "", "结果"), "om_question")
         self.assertTrue(api.send.call_args.args[4])
         await messenger.send("oc_private", View("result", "", "结果"), "om_private")
-        self.assertFalse(api.send.call_args.args[4])
+        self.assertTrue(api.send.call_args.args[4])
         await messenger.close()
 
-    async def test_replayed_group_restores_thread_reply_type_without_new_delivery(self):
+    async def test_replayed_group_restores_known_group_id_and_rejects_invalid_ids(self):
         messenger, api = self.messenger(allow_groups=True)
         messenger.remember_group("oc_replayed")
         messenger.remember_group("oc_../invalid")
+        self.assertIn("oc_replayed", messenger._known_group_ids)
+        self.assertNotIn("oc_../invalid", messenger._known_group_ids)
         await messenger.send("oc_replayed", View("result", "", "结果"), "om_control")
         self.assertTrue(api.send.call_args.args[4])
-        await messenger.send("oc_private", View("result", "", "结果"), "om_private")
-        self.assertFalse(api.send.call_args.args[4])
-        self.assertNotIn("oc_../invalid", messenger._known_group_ids)
         await messenger.close()
         disabled, _ = self.messenger()
         disabled.remember_group("oc_replayed")
@@ -458,7 +466,7 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
         await messenger.send("oc_new", View("result", "", "结果"), trigger.id)
         self.assertTrue(api.send.call_args.args[4])
         await messenger.send("oc_private", View("result", "", "结果"), "om_private")
-        self.assertFalse(api.send.call_args.args[4])
+        self.assertTrue(api.send.call_args.args[4])
         await messenger.close()
 
     async def test_group_context_reply_stays_in_own_thread_and_accepts_new_group(self):

@@ -40,7 +40,7 @@ class ReferenceBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.codex.complete(turn, "已核验的事实")
         await self.messenger.wait_record(lambda row: row.reply_to == item.id and row.view.kind == "result")
 
-    async def test_reference_reaches_existing_private_thread_without_using_group_thread(self):
+    async def test_reference_starts_dedicated_private_topic_and_followup_continues_it(self):
         group = replace(message("om_group", "旧型号问题", kind="group", chat="oc_support"),
                         mentioned_bot=True)
         group_turn = await self.begin(group)
@@ -50,13 +50,20 @@ class ReferenceBridgeTests(unittest.IsolatedAsyncioTestCase):
         await self.complete(old, old_turn)
         item = self.quoted()
         turn = await self.begin(item)
-        self.assertEqual(turn.thread, old_turn.thread)
+        self.assertNotEqual(turn.thread, old_turn.thread)
         self.assertNotEqual(turn.thread, group_turn.thread)
         self.assertIn(self.reference.text, turn.text.replace("\\n", "\n"))
         self.assertIn(item.text, turn.text)
         self.assertNotIn("旧型号问题", turn.text)
         self.messenger.fetch_quoted_context.assert_awaited_once_with(item)
         await self.complete(item, turn)
+        followup = self.quoted("om_followup", "那怎么修复？")
+        followup_turn = await self.begin(followup)
+        self.assertEqual(followup_turn.thread, turn.thread)
+        self.assertEqual(followup_turn.text, followup.text)
+        # Follow-up inside an already-started topic must not redundantly re-fetch quoted context.
+        self.messenger.fetch_quoted_context.assert_awaited_once_with(item)
+        await self.complete(followup, followup_turn)
 
     async def test_query_broker_uses_same_frozen_reference_and_current_actor(self):
         item = self.quoted()
@@ -132,13 +139,18 @@ class ReferenceBridgeTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse((await self.bridge._query_tool(turn.thread, turn.id, tool, {}))["ok"])
         self.assertTrue((await self.bridge._query_tool(turn.thread, turn.id, "tls_topics", {}))["ok"])
         await self.complete(item, turn)
-        followup = message("om_continue", "继续分析这个业务问题")
+        followup = self.quoted("om_continue", "继续分析这个业务问题")
         continued = await self.begin(followup)
         self.assertEqual(continued.thread, turn.thread)
         for tool in ("code_evidence", "code_read", "business_data_checks", "business_data_check"):
             self.assertFalse((await self.bridge._query_tool(continued.thread, continued.id, tool, {}))["ok"])
         self.assertTrue((await self.store.get_session(self.bridge._key(item))).data_context_restricted)
         await self.complete(followup, continued)
+        fresh = message("om_fresh_topic", "问一个全新的业务问题")
+        fresh_turn = await self.begin(fresh)
+        self.assertNotEqual(fresh_turn.thread, turn.thread)
+        self.assertTrue((await self.bridge._query_tool(fresh_turn.thread, fresh_turn.id, "business_data_checks", {}))["ok"])
+        await self.complete(fresh, fresh_turn)
 
     async def test_unread_images_do_not_authorize_database_checks(self):
         self.messenger.fetch_quoted_context.return_value = replace(self.reference, has_unread_images=True)

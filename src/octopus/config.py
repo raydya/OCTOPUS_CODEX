@@ -145,7 +145,7 @@ class Config:
             raise ConfigurationError("AGY_READ_ONLY / CODEX_READ_ONLY 必须为 true 或 false")
         read_only = read_only_value == "true"
         routing_raw = _env_pair_raw("AGY_TOPIC_ROUTING", "CODEX_TOPIC_ROUTING", "").lower()
-        routing_value = routing_raw or ("true" if read_only else "false")
+        routing_value = routing_raw or "false"
         if routing_value not in {"true", "false"} or (routing_value == "true" and not read_only):
             raise ConfigurationError("AGY_TOPIC_ROUTING / CODEX_TOPIC_ROUTING 必须为 true 或 false，且仅支持只读模式")
         mode = os.environ.get("AGY_MODE", "").strip().lower() or "default"

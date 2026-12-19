@@ -32,6 +32,7 @@ TRUNCATION = "\n\n…内容较长，已截断显示。"
 # reports these codes when that reaction, its message, or its chat is gone:
 # https://open.feishu.cn/document/server-docs/im-v1/message-reaction/delete
 REACTION_GONE_CODES = frozenset({231011, 231003, 230110, 231005, 232009})
+THREAD_REPLY_UNSUPPORTED_CODES = frozenset({230071, 230072})
 IMAGE_DEFAULT_PROMPT = "请结合当前问题、对话上下文和这张图片核验事实并回答问题。"
 TOPIC_DEFAULT_PROMPT = "请结合本话题上下文核验事实并回答其中的问题。"
 IMAGE_INVALID = "无法读取这条消息中的图片，请重新发送图片。"
@@ -908,16 +909,23 @@ class FeishuMessenger:
             accepted = True
         except asyncio.CancelledError:
             raise
-        except Exception:
-            self._log("Feishu delivery not accepted; requesting retry.")
+        except Exception as exc:
+            self._log(f"Feishu delivery not accepted ({type(exc).__name__}); requesting retry.")
         await asyncio.to_thread(self._connection.send, {
             "delivery_id": item.get("delivery_id"), "accepted": accepted,
         })
 
     async def send(self, chat_id: str, view: View, reply_to: str | None = None) -> str:
         content = _json(build_card(view))
-        response = await self._request("send", chat_id, content, reply_to, uuid.uuid4().hex,
-                                       bool(reply_to and chat_id in self._known_group_ids))
+        reply_in_thread = bool(reply_to)
+        try:
+            response = await self._request("send", chat_id, content, reply_to, uuid.uuid4().hex,
+                                           reply_in_thread)
+        except RuntimeError as exc:
+            if not (reply_in_thread and any(f"(code {code})" in str(exc)
+                                            for code in THREAD_REPLY_UNSUPPORTED_CODES)):
+                raise
+            response = await self._request("send", chat_id, content, reply_to, uuid.uuid4().hex, False)
         message_id = getattr(getattr(response, "data", None), "message_id", None)
         if not isinstance(message_id, str) or not message_id:
             raise RuntimeError("Feishu send returned no message ID")

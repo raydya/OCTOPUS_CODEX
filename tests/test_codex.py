@@ -149,6 +149,35 @@ class AgyStdioClientTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ThreadHistoryUnavailableError):
             await self.client.resume_thread("nonexistent-session", str(PROJECT_ROOT))
 
+    async def test_resume_thread_falls_back_to_session_load_on_failed_read(self):
+        from unittest.mock import patch
+        from octopus.agy import _RpcError
+
+        # 1. session/resume suggests session/load -> falls back and succeeds
+        calls = []
+
+        async def request_ok(method, params, **kwargs):
+            calls.append(method)
+            if method == "session/resume":
+                raise _RpcError({"code": -32603, "message": "Failed to read session sid-1; retry, or load it with session/load"})
+            return {"configOptions": []}
+
+        with patch.object(self.client, "_request", side_effect=request_ok):
+            await self.client.resume_thread("sid-1", str(PROJECT_ROOT))
+        self.assertEqual(calls[:2], ["session/resume", "session/load"])
+
+        # 2. Both session/resume and session/load fail -> raises ThreadHistoryUnavailableError
+        calls.clear()
+
+        async def request_fail(method, params, **kwargs):
+            calls.append(method)
+            raise _RpcError({"code": -32603, "message": "Failed to read session old-codex; retry, or load it with session/load"})
+
+        with patch.object(self.client, "_request", side_effect=request_fail):
+            with self.assertRaises(ThreadHistoryUnavailableError):
+                await self.client.resume_thread("old-codex", str(PROJECT_ROOT))
+        self.assertEqual(calls, ["session/resume", "session/load"])
+
     async def test_cancel_and_active_turn_guard(self):
         sid = await self.client.create_thread(str(PROJECT_ROOT))
         turn_id = await self.client.start_turn(sid, "WAIT_CANCEL")

@@ -9,6 +9,10 @@ from typing import Any
 from psycopg import AsyncConnection, OperationalError
 from psycopg.rows import dict_row
 
+KEEPALIVE_IDLE_SECONDS = 30
+KEEPALIVE_INTERVAL_SECONDS = 10
+KEEPALIVE_COUNT = 3
+
 
 async def connect_database(database_url: str, *, timeout: float = 30) -> AsyncConnection[dict[str, Any]]:
     """Wait for PostgreSQL availability, without retrying SQL or leaking DSNs."""
@@ -22,7 +26,14 @@ async def connect_database(database_url: str, *, timeout: float = 30) -> AsyncCo
         try:
             return await asyncio.wait_for(
                 AsyncConnection.connect(
-                    database_url, autocommit=True, row_factory=dict_row, connect_timeout=5,
+                    database_url,
+                    autocommit=True,
+                    row_factory=dict_row,
+                    connect_timeout=5,
+                    keepalives=1,
+                    keepalives_idle=KEEPALIVE_IDLE_SECONDS,
+                    keepalives_interval=KEEPALIVE_INTERVAL_SECONDS,
+                    keepalives_count=KEEPALIVE_COUNT,
                 ),
                 timeout=remaining,
             )

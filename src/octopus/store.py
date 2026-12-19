@@ -7,7 +7,7 @@ import time
 from dataclasses import asdict, dataclass
 from typing import Any, Literal
 
-from psycopg import AsyncConnection, sql
+from psycopg import AsyncConnection, InterfaceError, OperationalError, sql
 from psycopg.types.json import Jsonb
 
 from .access_store import ACCESS_SCHEMA, AccessStore
@@ -140,6 +140,63 @@ class Store(AccessStore, TopicStore):
             self._service_lock_acquired = bool(row and row["acquired"])
             return self._service_lock_acquired
 
+    @property
+    def is_broken(self) -> bool:
+        return bool(getattr(self._db, "closed", False) or getattr(self._db, "broken", False))
+
+    async def ping(self, *, timeout: float = 5.0) -> None:
+        """Verify the PostgreSQL connection and session service lock remain healthy."""
+        if (isinstance(timeout, bool) or not isinstance(timeout, (int, float))
+                or not math.isfinite(timeout) or timeout <= 0):
+            raise ValueError("数据库探活超时必须大于零")
+        if self.is_broken:
+            raise OperationalError("PostgreSQL 连接已断开")
+        deadline = time.monotonic() + timeout
+        acquired = False
+        try:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise OperationalError("PostgreSQL 健康检查超时")
+            await asyncio.wait_for(self._lock.acquire(), timeout=remaining)
+            acquired = True
+            if self.is_broken:
+                raise OperationalError("PostgreSQL 连接已断开")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise OperationalError("PostgreSQL 健康检查超时")
+            if self._service_lock_acquired:
+                cursor = await asyncio.wait_for(
+                    self._db.execute(
+                        """SELECT EXISTS (
+                               SELECT 1 FROM pg_catalog.pg_locks
+                               WHERE locktype = 'advisory'
+                                 AND pid = pg_catalog.pg_backend_pid()
+                                 AND granted
+                           ) AS locked"""
+                    ),
+                    timeout=remaining,
+                )
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise OperationalError("PostgreSQL 健康检查超时")
+                row = await asyncio.wait_for(cursor.fetchone(), timeout=remaining)
+                if not row or not row["locked"]:
+                    self._service_lock_acquired = False
+                    raise OperationalError("PostgreSQL 服务锁已丢失")
+            else:
+                cursor = await asyncio.wait_for(self._db.execute("SELECT 1 AS ok"), timeout=remaining)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise OperationalError("PostgreSQL 健康检查超时")
+                row = await asyncio.wait_for(cursor.fetchone(), timeout=remaining)
+                if not row or row["ok"] != 1:
+                    raise OperationalError("PostgreSQL 健康检查异常")
+        except TimeoutError:
+            raise OperationalError("PostgreSQL 健康检查超时") from None
+        finally:
+            if acquired:
+                self._lock.release()
+
     async def session(self, key: str, chat_id: str, sender_id: str, *, topic_id: str = "") -> Session:
         if not isinstance(topic_id, str):
             raise ValueError("话题 ID 必须是文本")
@@ -178,6 +235,20 @@ class Store(AccessStore, TopicStore):
     async def get_session(self, key: str) -> Session | None:
         async with self._lock:
             return await self._get_session(key)
+
+    async def latest_session(self, chat_id: str, sender_id: str, key_prefix: str = "") -> Session | None:
+        async with self._lock:
+            cursor = await self._db.execute(
+                """SELECT key, chat_id, sender_id, thread_id, blocked_reason, scope, topic_id,
+                          data_context_restricted
+                   FROM sessions
+                   WHERE chat_id = %s AND sender_id = %s AND scope = 'personal'
+                     AND (%s = '' OR LEFT(key, char_length(%s)) = %s)
+                   ORDER BY updated_at DESC LIMIT 1""",
+                (chat_id, sender_id, key_prefix, key_prefix, key_prefix),
+            )
+            row = await cursor.fetchone()
+            return Session(**row) if row else None
 
     async def set_thread(self, key: str, thread_id: str | None) -> None:
         async with self._lock:
@@ -313,6 +384,11 @@ class Store(AccessStore, TopicStore):
             cursor = await self._db.execute("SELECT reaction_id FROM jobs WHERE id = %s", (message_id,))
             row = await cursor.fetchone()
             return row["reaction_id"] if row else None
+
+    async def has_job(self, message_id: str) -> bool:
+        async with self._lock:
+            cursor = await self._db.execute("SELECT 1 FROM jobs WHERE id = %s", (message_id,))
+            return await cursor.fetchone() is not None
 
     async def save_reaction(self, message_id: str, reaction_id: str) -> None:
         async with self._lock:
@@ -643,9 +719,20 @@ class Store(AccessStore, TopicStore):
                 return [IncomingMessage(**row["message_json"]) for row in sorted(rows, key=lambda row: row["sequence"])]
 
     async def close(self) -> None:
-        async with self._lock:
-            await self._db.close()
-            self._service_lock_acquired = False
+        self._service_lock_acquired = False
+        acquired = False
+        try:
+            await asyncio.wait_for(self._lock.acquire(), timeout=2)
+            acquired = True
+        except TimeoutError:
+            pass
+        try:
+            await asyncio.wait_for(self._db.close(), timeout=3)
+        except Exception:
+            pass
+        finally:
+            if acquired:
+                self._lock.release()
 
 
 def _job(row: dict[str, Any]) -> Job:

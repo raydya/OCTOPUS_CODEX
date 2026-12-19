@@ -12,6 +12,8 @@ import uuid
 from dataclasses import dataclass, field, replace
 from typing import Any
 
+from psycopg import InterfaceError, OperationalError
+
 from .agy import ActiveTurnError, ThreadHistoryUnavailableError, TurnPreparationError
 from .config import Config
 from .contracts import (Button, CardAction, CodexClient, CodexEvent, IncomingMessage,
@@ -47,20 +49,20 @@ class GroupContextError(ValueError):
     """A topic could not be read safely; the user can resend its details."""
 
 
-HELP = """直接发消息即可开始或继续当前对话。同一聊天中的每位用户有独立会话。
-支持图片和图文提问，每条最多4张图片，总大小不超过5 MiB。
+HELP = """直接发一条新消息就会开启一个新话题和独立会话；在该话题卡片下继续回复即可延续当前上下文。
+支持图片和图文提问，每条最多4张图片，总大小不超过5 MiB；不同话题可并行处理，同一话题内按顺序执行。
 
-/new — 开启新会话（旧会话保存在 AGY）
-/status — 查看执行和排队状态
-/stop — 停止当前任务，并取消本会话排队任务
-/resume — 检查上次中断的任务后，恢复暂停的会话队列
-/last — 重新查看最近一次结果
+/status — 查看当前话题（或最近话题）的执行和排队状态
+/stop — 停止当前话题的任务，并取消其排队消息
+/resume — 检查上次中断的任务后，恢复暂停的话题队列
+/last — 重新查看当前话题最近一次结果
+/new — 重置当前话题的上下文（新问题直接发新消息即可）
 /approve 编号 — 允许指定的本次操作
 /deny 编号 — 拒绝指定的本次操作
 /answer 编号 答案 — 回答 AGY 的问题
 /help — 查看帮助
 
-任务进行中收到的新消息会排队。操作确认也可直接点击卡片按钮。"""
+操作确认也可直接点击卡片按钮。"""
 
 
 def split_text(text: str, limit: int = 6000) -> list[str]:
@@ -143,7 +145,19 @@ class Bridge:
         self.closed = False
         self.connected = False
         self.fatal = asyncio.Event()
+        self.fatal_reason = ""
         self._unregister = codex.on_event(self.events.put_nowait)
+
+    def _fail(self, reason: str) -> None:
+        if not self.fatal_reason:
+            self.fatal_reason = reason
+        self.fatal.set()
+
+    def _check_database_failure(self, exc: BaseException | None = None) -> None:
+        if self.closed:
+            return
+        if bool(getattr(self.store, "is_broken", False)) or isinstance(exc, (OperationalError, InterfaceError)):
+            self._fail("database_disconnected")
 
     def _background(self, coro: Any, *, critical: bool = False) -> asyncio.Task[Any]:
         task = asyncio.create_task(coro)
@@ -151,10 +165,12 @@ class Bridge:
         def finished(done: asyncio.Task[Any]) -> None:
             self.tasks.discard(done)
             if not done.cancelled() and done.exception():
+                exc = done.exception()
                 # Exceptions can include request metadata; never log raw SDK errors.
-                log.error("后台操作失败 (%s)", type(done.exception()).__name__)
+                log.error("后台操作失败 (%s)", type(exc).__name__)
+                self._check_database_failure(exc)
                 if critical:
-                    self.fatal.set()
+                    self._fail("background_error")
         task.add_done_callback(finished)
         return task
 
@@ -240,7 +256,40 @@ class Bridge:
         prefix = READ_ONLY_POLICY + ":" if self.config.read_only else ""
         if self.config.read_only and message.chat_type == "group":
             return f"{prefix}group:{message.chat_id}:{message.topic_id}"
-        return f"{prefix}{message.chat_id}:{message.sender_id}"
+        if self.router:
+            return f"{prefix}{message.chat_id}:{message.sender_id}"
+        if message.chat_type == "group":
+            return f"group:{message.chat_id}:{message.sender_id}:{message.topic_id}"
+        return f"{prefix}{message.chat_id}:{message.sender_id}:{message.topic_id}"
+
+    def _chat_session_prefix(self, message: IncomingMessage) -> str:
+        prefix = READ_ONLY_POLICY + ":" if self.config.read_only else ""
+        if message.chat_type == "group" and not self.config.read_only:
+            return f"group:{message.chat_id}:{message.sender_id}:"
+        return f"{prefix}{message.chat_id}:{message.sender_id}:"
+
+    async def _resolve_command_target(self, message: IncomingMessage) -> tuple[str, Any]:
+        scope = self._key(message)
+        if self.router:
+            reference = message.parent_id or (message.root_id if message.chat_type == "p2p" else "")
+            linked = await self.store.topic_for_message(scope, reference) if reference else None
+            key = linked or await self.store.current_topic(scope, message.sender_id) or scope
+            return key, await self.store.get_session(key)
+        if self._support_group(message) or message.in_topic:
+            return scope, await self.store.get_session(scope)
+        prefix = self._chat_session_prefix(message)
+        for active in reversed(list(self.active.values())):
+            if active.job.session_key.startswith(prefix):
+                return active.job.session_key, await self.store.get_session(active.job.session_key)
+        for busy_key in self.busy:
+            if busy_key.startswith(prefix):
+                return busy_key, await self.store.get_session(busy_key)
+        latest_fn = getattr(self.store, "latest_session", None)
+        if callable(latest_fn):
+            latest = await latest_fn(message.chat_id, message.sender_id, prefix)
+            if latest is not None:
+                return latest.key, latest
+        return scope, await self.store.get_session(scope)
 
     def _support_group(self, message: IncomingMessage) -> bool:
         return (self.config.read_only and self.config.allow_groups and message.chat_type == "group"
@@ -272,6 +321,13 @@ class Bridge:
 
     async def receive(self, message: IncomingMessage) -> None:
         """Only persist/validate here: Feishu needs its event ACK in <3 seconds."""
+        try:
+            await self._receive(message)
+        except BaseException as exc:
+            self._check_database_failure(exc)
+            raise
+
+    async def _receive(self, message: IncomingMessage) -> None:
         if self.closed:
             return
         authorized = await self._authorized(message)
@@ -306,10 +362,11 @@ class Bridge:
                     text = f"/{provider}-auth"
                     message = replace(message, text=text)
                     break
-        if self._support_group(message):
-            await self.store.session(key, message.chat_id, message.sender_id, topic_id=message.topic_id)
-        else:
-            await self.store.session(key, message.chat_id, message.sender_id)
+        if self.router:
+            if self._support_group(message):
+                await self.store.session(key, message.chat_id, message.sender_id, topic_id=message.topic_id)
+            else:
+                await self.store.session(key, message.chat_id, message.sender_id)
         command = text.split(maxsplit=1)[0].lower() if text.startswith("/") else ""
         if command and (plain_text or (command in _AUTH_COMMANDS and self.provider_authorization)):
             if self.config.read_only:
@@ -328,6 +385,11 @@ class Bridge:
             if queued:
                 self.control_wakeup.set()
             return
+        if not self.router:
+            if self._support_group(message):
+                await self.store.session(key, message.chat_id, message.sender_id, topic_id=message.topic_id)
+            else:
+                await self.store.session(key, message.chat_id, message.sender_id)
         if self.config.read_only:
             admitted = await self.store.admission(key, message, max_pending=self.config.max_pending_per_user,
                 daily_limit=self.config.daily_task_limit, min_interval_seconds=self.config.min_interval_seconds,
@@ -420,7 +482,8 @@ class Bridge:
                     # Compensate a failed persistence write while we still have the ID.
                     await self.messenger.remove_reaction(message.id, reaction_id)
                     raise
-        except Exception:
+        except Exception as exc:
+            self._check_database_failure(exc)
             # A cosmetic acknowledgement must not lose or block accepted work.
             log.warning("Typing 表情添加失败；请检查连接及 im:message.reactions:write_only 权限，任务将继续")
         # /stop may have cancelled a queued job during the HTTP request.
@@ -448,10 +511,18 @@ class Bridge:
                 except Exception:
                     # Keep the ID so another completion or restart can retry.
                     log.warning("任务表情移除失败，将在后续任务结束或重启时重试")
-        except Exception:
+        except Exception as exc:
+            self._check_database_failure(exc)
             log.warning("无法读取待清理表情，将在后续任务结束或重启时重试")
 
     async def receive_action(self, action: CardAction) -> None:
+        try:
+            await self._receive_action(action)
+        except BaseException as exc:
+            self._check_database_failure(exc)
+            raise
+
+    async def _receive_action(self, action: CardAction) -> None:
         if self.closed:
             return
         if self.provider_authorization and action.ticket_id.startswith("provider-auth:"):
@@ -498,11 +569,7 @@ class Bridge:
             else:
                 await self.provider_authorization.request_manual(message, provider=provider)
             return
-        key = scope
-        if self.router:
-            reference = message.parent_id or (message.root_id if message.chat_type == "p2p" else "")
-            linked = await self.store.topic_for_message(scope, reference) if reference else None
-            key = linked or await self.store.current_topic(scope, message.sender_id) or scope
+        key, session = await self._resolve_command_target(message)
         active = next((x for x in self.active.values() if x.job.session_key == key), None)
         if self._support_group(message) and command in ({"/stop", "/resume"} if self.router else {"/new", "/stop", "/resume"}):
             member = await self.store.member(message.sender_id)
@@ -554,22 +621,47 @@ class Bridge:
                 help_text += "\n" + _AUTH_HELP
             await self._notice(message, "AGY 使用说明", help_text)
         elif command == "/status":
-            session = await self.store.get_session(key)
-            queued = await self.store.pending_count(key)
+            if not self.router and not self._support_group(message) and not message.in_topic and session is None and not active and key not in self.busy:
+                await self._notice(message, "会话状态", "状态：空闲\n直接发送新消息即可开启新话题会话。")
+                return
+            queued = await self.store.pending_count(key) if session is not None else 0
             status = active.activity if active else ("任务正在启动" if key in self.busy else "空闲")
             if key in self.blocked:
-                status = "暂停：" + (session.blocked_reason or "上次执行状态待确认")
+                status = "暂停：" + ((session.blocked_reason if session else None) or "上次执行状态待确认")
             topic = await self.store.topic_by_key(scope, key) if self.router else None
             routing = "\n正在判断新消息的主题" if scope in self.routing_jobs else ""
-            await self._notice(message, "会话状态", (f"主题：{topic.title}\n" if topic else "") + f"状态：{status}\n排队：{queued}\n会话：{session.thread_id or '尚未创建'}" + routing)
+            parallel = ""
+            if not self.router and not self._support_group(message) and not message.in_topic:
+                prefix = self._chat_session_prefix(message)
+                running_topics = sum(1 for item in self.busy if item.startswith(prefix))
+                if running_topics > 1:
+                    parallel = f"\n当前并行话题数：{running_topics}"
+            thread_label = (session.thread_id if session else None) or "尚未创建"
+            await self._notice(
+                message,
+                "会话状态",
+                (f"主题：{topic.title}\n" if topic else "")
+                + f"状态：{status}\n排队：{queued}\n会话：{thread_label}"
+                + parallel
+                + routing,
+            )
         elif command == "/new":
-            if key in self.busy or await self.store.pending_count(key):
+            if not self.router and not self._support_group(message) and not message.in_topic:
+                await self._notice(
+                    message,
+                    "直接发新消息即可",
+                    "直接发送新消息就会自动开启新话题和独立会话，无需手动 /new。如需重置某个已有话题的上下文，请在该话题下回复 /new。",
+                )
+                return
+            if key in self.busy or (session is not None and await self.store.pending_count(key)):
                 await self._notice(message, "当前仍有任务", "请先 /stop 并等待任务停止，再使用 /new。")
             else:
-                previous = await self.store.get_session(key)
-                if previous.thread_id:
+                if session is None:
+                    await self._notice(message, "尚未创建会话", "当前话题还没有建立 AGY 会话，直接发送问题即可。")
+                    return
+                if session.thread_id:
                     try:
-                        if await self.codex.active_turn(previous.thread_id):
+                        if await self.codex.active_turn(session.thread_id):
                             await self._notice(message, "旧会话仍在执行", "请先 /stop 停止宿主机上的旧任务，再使用 /new。")
                             return
                     except Exception:
@@ -587,7 +679,7 @@ class Bridge:
             if key in self.busy:
                 await self._notice(message, "正在处理上次任务", "排队消息已保留，请稍后再 /resume。")
                 return
-            previous = await self.store.get_session(key)
+            previous = session
             if previous and previous.thread_id:
                 try:
                     await self.codex.resume_thread(previous.thread_id, self.config.workspace)
@@ -598,7 +690,7 @@ class Bridge:
                 except ThreadHistoryUnavailableError:
                     next_step = "用 /new 开启新问题"
                     if not self.router and await self.store.pending_count(key):
-                        next_step = "先用 /stop 取消排队消息，再用 /new 开启新会话"
+                        next_step = "直接发新消息开启新话题，或在本话题内先用 /stop 再用 /new 重置"
                     await self._notice(message, "无法恢复原会话历史",
                         f"排队消息已保留。恢复 AGY 历史后可再 /resume。也可以{next_step}，重新发送原问题并附上引用的消息或图片。")
                     return
@@ -616,8 +708,10 @@ class Bridge:
                 cancelled = await self.store.cancel_pending_routes(scope, message.sender_id)
                 if key != scope or await self.store.topic_by_key(scope, key):
                     cancelled += await self.store.cancel_routed_jobs(key)
-            else:
+            elif session is not None or active or key in self.busy:
                 cancelled = await self.store.cancel_queued(key)
+            else:
+                cancelled = 0
             self._reaction_cleanup_wakeup.set()
             if active:
                 active.stopping = True
@@ -629,9 +723,8 @@ class Bridge:
                 self._stop_starting.add(key)
                 await self._notice(message, "已请求停止", f"已取消 {cancelled} 条排队消息，启动中的任务将停止。")
             else:
-                session = await self.store.get_session(key)
                 previous_turn = None
-                if key in self.blocked and session.thread_id and hasattr(self.codex, "active_turn"):
+                if key in self.blocked and session and session.thread_id and hasattr(self.codex, "active_turn"):
                     previous_turn = await self.codex.active_turn(session.thread_id)
                 if previous_turn:
                     await self.codex.interrupt(session.thread_id, previous_turn)
@@ -643,11 +736,20 @@ class Bridge:
             if result:
                 await self._send_parts(message, "", result["text"], session_key=key)
             else:
-                await self._notice(message, "暂无结果", "当前聊天尚未保存执行结果。")
+                await self._notice(message, "暂无结果", "当前话题尚未保存执行结果。")
         elif command in {"/approve", "/deny", "/answer"}:
             ticket = self.tickets.get(parts[1]) if len(parts) >= 2 else None
             ticket_scope = self._key(ticket.active.job.message) if ticket else None
-            matching = ticket_scope == scope if self.router else bool(ticket and ticket.active.job.session_key == key)
+            matching = (
+                ticket_scope == scope if self.router
+                else bool(
+                    ticket
+                    and (
+                        ticket.active.job.session_key == key
+                        or (not message.in_topic and ticket.active.job.message.chat_id == message.chat_id)
+                    )
+                )
+            )
             if (not ticket or ticket.consumed or not matching
                     or ticket.active.job.message.sender_id != message.sender_id):
                 await self._notice(message, "请求不可用", "编号不存在、已处理或已过期。请使用当前会话中最新的卡片。")
@@ -1054,6 +1156,10 @@ class Bridge:
             data_allowed,
         )
 
+    async def _is_known_job(self, message_id: str) -> bool:
+        fn = getattr(self.store, "has_job", None)
+        return bool(await fn(message_id)) if callable(fn) else False
+
     async def _quoted_prompt(self, message: IncomingMessage) -> tuple[str, bool, str]:
         """Freeze the explicit reference once for both the model and query broker."""
         failure = "暂时无法读取你引用的消息内容。"
@@ -1119,6 +1225,7 @@ class Bridge:
                     or not await self._authorized(job.message)):
                 await self.store.finish_job(job.id, "任务已取消或成员已停用")
                 return
+            session = await self.store.get_session(job.session_key)
             prompt, context_data_allowed = job.message.text, True
             question = None
             if self.router:
@@ -1132,7 +1239,9 @@ class Bridge:
                 if (job.message.image_keys or not context_data_allowed
                         or not dms_request_allowed(job.message.text)):
                     await self.store.restrict_session_data(job.session_key)
-            elif job.message.chat_type == "p2p" and (job.message.parent_id or job.message.root_id):
+            elif (job.message.chat_type == "p2p" and (job.message.parent_id or job.message.root_id)
+                  and not session.thread_id and not job.message.thread_id
+                  and not await self._is_known_job(job.message.parent_id or job.message.root_id)):
                 prompt, context_data_allowed, question = await self._quoted_prompt(job.message)
                 if self.config.read_only and (job.message.image_keys or not context_data_allowed):
                     await self.store.restrict_session_data(job.session_key)
@@ -1143,7 +1252,6 @@ class Bridge:
                     or not await self._authorized(job.message)):
                 await self.store.finish_job(job.id, "任务已取消或成员已停用")
                 return
-            session = await self.store.get_session(job.session_key)
             context_data_allowed &= not session.data_context_restricted
             try:
                 if session.thread_id:
@@ -1198,7 +1306,7 @@ class Bridge:
             if isinstance(exc, ActiveTurnError):
                 reason = "上次任务仍在执行。本条消息尚未提交，已保留在队列中。请等上次任务结束后 /resume。"
             elif isinstance(exc, ThreadHistoryUnavailableError):
-                reason = "AGY 无法读取原会话历史。本条消息尚未提交，队列已暂停。用 /resume 查看恢复方式。"
+                reason = "AGY 无法读取原会话历史。本条消息尚未提交，队列已暂停。可直接发新消息开启新话题，或在本话题内先 /stop 再 /new 重置。"
             else:
                 reason = "AGY 启动准备失败，本条消息尚未提交，已保留在队列中。请稍后用 /resume 恢复。"
             log.warning("AGY 任务尚未提交 (%s)", type(exc.__cause__ or exc).__name__)
@@ -1313,7 +1421,7 @@ class Bridge:
                 if not active.done.done():
                     active.done.set_result(CodexEvent("completed", thread_id=active.thread_id,
                         turn_id=active.turn_id, status="connection_lost", error="AGY 连接中断，执行结果待确认；未自动重跑。"))
-            self.fatal.set()  # supervisor restarts a fresh connection, durable queue is retained
+            self._fail("agy_disconnected")  # supervisor restarts a fresh connection, durable queue is retained
             return
         active = self.active.get(event.thread_id)
         if not active or (active.turn_id and event.turn_id and active.turn_id != event.turn_id):

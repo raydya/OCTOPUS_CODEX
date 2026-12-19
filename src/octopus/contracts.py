@@ -27,10 +27,14 @@ class IncomingMessage:
         object.__setattr__(self, "image_keys", tuple(self.image_keys))
 
     @property
+    def in_topic(self) -> bool:
+        return bool(self.root_id or self.parent_id)
+
+    @property
     def topic_id(self) -> str:
         # The first message may not have a thread_id until the first reply.
         # Reply events retain the root message ID across that transition.
-        return self.root_id or self.id
+        return self.root_id or self.parent_id or self.id
 
 
 @dataclass(frozen=True)

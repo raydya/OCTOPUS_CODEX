@@ -206,7 +206,7 @@ class ReadonlyBridgeTests(unittest.IsolatedAsyncioTestCase):
         turn = await self.begin()
         self.assertNotEqual(turn.thread, "personal-thread")
         self.assertNotEqual(self.store.jobs["old-queued"].state, "queued")
-        self.assertIn("readonly:v2:oc_shared:ou_alice", self.store.sessions)
+        self.assertIn("readonly:v2:oc_shared:ou_alice:input", self.store.sessions)
 
     async def test_scope_namespace_never_resumes_previous_readonly_policy(self):
         key = "readonly:v1:oc_shared:ou_alice"
@@ -358,7 +358,7 @@ class ReadonlyBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.codex.complete(turn, 'status=failed created_by=operator-7 order_id=456 手机号=13800138000 email="alice@example.com"')
         await self.store.wait_state("input", "done")
         final = await self.messenger.wait_record(lambda record: record.view.kind == "result")
-        saved = self.store.results["readonly:v2:oc_shared:ou_alice"]["text"]
+        saved = self.store.results["readonly:v2:oc_shared:ou_alice:input"]["text"]
         self.assertNotIn("13800138000", saved)
         self.assertNotIn("alice@example.com", saved)
         self.assertEqual(final.view.text, saved)

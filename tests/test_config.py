@@ -55,9 +55,11 @@ class ConfigTests(unittest.TestCase):
             with self.assertRaisesRegex(ConfigurationError, "CODEX_REASONING_EFFORT"):
                 Config.from_env()
 
-    def test_topic_routing_is_readonly_default_and_explicitly_switchable(self):
+    def test_topic_routing_defaults_off_and_is_explicitly_switchable_in_readonly(self):
         readonly = {**self.env, "CODEX_READ_ONLY": "true", "QUERY_TOKEN_FILE": str(self.token)}
         with patch.dict(os.environ, readonly, clear=True):
+            self.assertFalse(Config.from_env().topic_routing)
+        with patch.dict(os.environ, {**readonly, "CODEX_TOPIC_ROUTING": "true"}, clear=True):
             self.assertTrue(Config.from_env().topic_routing)
         with patch.dict(os.environ, {**readonly, "CODEX_TOPIC_ROUTING": "false"}, clear=True):
             self.assertFalse(Config.from_env().topic_routing)
@@ -136,7 +138,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(config.model, "gemini-4-neon")
         self.assertEqual(config.reasoning_effort, "high")
         self.assertTrue(config.read_only)
-        self.assertTrue(config.topic_routing)
+        self.assertFalse(config.topic_routing)
         self.assertEqual(config.mode, "default")
 
     def test_agy_mode_auto_allowed_only_outside_readonly(self):

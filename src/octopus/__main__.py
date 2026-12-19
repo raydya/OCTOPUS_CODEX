@@ -21,6 +21,20 @@ from .queries import QueryClient, TOOL_SPECS
 
 log = logging.getLogger("octopus")
 STATUS_FILE = Path(os.environ.get("OCTOPUS_STATUS_FILE", "/run/octopus/status.json"))
+HEALTH_LOOP_INTERVAL = 5.0
+DB_HEALTH_INTERVAL = 15.0
+DB_HEALTH_TIMEOUT = 5.0
+
+
+async def _wait_any(*events: asyncio.Event, timeout: float) -> None:
+    tasks = [asyncio.create_task(event.wait()) for event in events]
+    try:
+        await asyncio.wait(tasks, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 def status(state: str) -> None:
@@ -91,30 +105,54 @@ async def run(wait_for_config: bool) -> None:
         bridge = Bridge(config, store, messenger, agy_client(config), queries=queries)
         await bridge.start()
         log.info("已启动应用 %s 的桥接进程；消息接收情况需在飞书验证。", config.app_id)
+        last_db_check = time.monotonic()
         while not stop.is_set() and not bridge.fatal.is_set():
             if not messenger.is_alive:
+                status("feishu_stopped")
+                log.error("飞书监听进程已退出，准备退出并由 Compose 重启恢复")
                 raise RuntimeError("飞书监听进程已退出")
             if messenger.connection_stalled:
+                status("feishu_stalled")
+                log.error("飞书连接或心跳超时，准备退出并由 Compose 重启恢复")
                 raise RuntimeError("飞书连接或心跳超时")
+            if getattr(store, "is_broken", False) or time.monotonic() - last_db_check >= DB_HEALTH_INTERVAL:
+                try:
+                    await store.ping(timeout=DB_HEALTH_TIMEOUT)
+                except Exception as exc:
+                    status("database_disconnected")
+                    log.error("PostgreSQL 连接探活失败（%s），准备退出并由 Compose 重启恢复", type(exc).__name__)
+                    raise RuntimeError("PostgreSQL 连接中断，等待 Compose 重启恢复") from None
+                last_db_check = time.monotonic()
             status("running" if messenger.is_connected else "feishu_connecting")
-            try:
-                await asyncio.wait_for(stop.wait(), 5)
-            except TimeoutError:
-                pass
-        if bridge.fatal.is_set():
-            status("agy_disconnected")
-            try:
-                await asyncio.wait_for(bridge.idle.wait(), 5)
-            except TimeoutError:
-                pass
-            raise RuntimeError("AGY 连接中断，等待 Compose 重启恢复；未知结果的会话会暂停")
+            await _wait_any(stop, bridge.fatal, timeout=HEALTH_LOOP_INTERVAL)
+        if bridge.fatal.is_set() and not stop.is_set():
+            reason = getattr(bridge, "fatal_reason", "") or "agy_disconnected"
+            status(reason)
+            if reason != "database_disconnected":
+                try:
+                    await asyncio.wait_for(bridge.idle.wait(), 5)
+                except TimeoutError:
+                    pass
+            if reason == "database_disconnected":
+                log.error("PostgreSQL 连接中断，准备退出并由 Compose 重启恢复")
+                raise RuntimeError("PostgreSQL 连接中断，等待 Compose 重启恢复")
+            if reason == "agy_disconnected":
+                log.error("AGY 连接中断，准备退出并由 Compose 重启恢复；未知结果的会话会暂停")
+                raise RuntimeError("AGY 连接中断，等待 Compose 重启恢复；未知结果的会话会暂停")
+            log.error("后台关键任务异常，准备退出并由 Compose 重启恢复")
+            raise RuntimeError("后台关键任务异常，等待 Compose 重启恢复")
     finally:
         if bridge:
             try:
                 await asyncio.wait_for(bridge.close(), 20)
             except TimeoutError:
                 log.warning("服务停止超时；未完成任务将在重启时标记待检查")
-        await store.close()
+            except Exception:
+                log.warning("服务停止清理未完全完成；未完成任务将在重启时标记待检查")
+        try:
+            await asyncio.wait_for(store.close(), 5)
+        except Exception:
+            pass
         status("stopped")
 
 
